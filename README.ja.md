@@ -1,26 +1,18 @@
-# OPNsense で OCN バーチャルコネクト（MAP-E）を使うためのフォーク
+# OPNsense で OCN バーチャルコネクト（MAP-E）を使う
 
-[kawaii-not-kawaii/ds-lite-opnsense](https://github.com/kawaii-not-kawaii/ds-lite-opnsense) をフォークして、**OCN バーチャルコネクト（MAP-E）** で使えるように手を加えたものです。
+このプラグインで **OCN バーチャルコネクト（MAP-E）** を使うための手順です。[kohei0018](https://github.com/kohei0018/ds-lite-opnsense) さんのフォークで書かれたものを、本体に取り込みました。プラグイン全体の説明は英語の [README.md](README.md) を参照してください。
 
-- 修正は **`ocn-mape` ブランチ** にあります。`main` は本家のまま変更していません
-- 本家へのプルリクエストは出していません
-- 本家の英語の README（[README.md](README.md)）も、あわせて参照してください
-
-> ⚠️ **実験的なものです。** MAP-E のモードは本家でも experimental 扱いです。使うときは、元のルーターにいつでも戻せるようにしておいてください。
+> ⚠️ **実験的なものです。** 使うときは、元のルーターにいつでも戻せるようにしておいてください。
 
 ---
 
-## 本家からの変更点
+## OCN 用の設定項目
 
-| 変更 | 内容 |
+| 項目 | 内容 |
 |---|---|
-| **CE アドレスの形式を選べるようにした** | `rfc`（RFC 7597、本家と同じ）と `draft03`（draft-ietf-softwire-map-03）から選べます。**OCN は `draft03` 形式です** |
-| **OCN 用のプロファイルを追加** | 「OCN Virtual Connect」を選ぶと、BR `2001:380:a120::9`・PSID offset `6`・CE 形式 `draft03` が自動で入ります |
-| **GUI に項目を追加** | 「MAP-E CE Address Format」（Advanced mode で表示）。空欄ならプロファイルの値を使います |
-| **`mape_calc.sh` の引数を追加** | 6 番目の引数で CE 形式を指定できます |
-| **テストを追加** | `os-dslite/tests/test_mape_ocn.sh` |
-
-v6プラスのプロファイルは変更していません（`rfc` のまま）。
+| **MAP-E Profile** | 「OCN Virtual Connect」を選ぶと、BR `2001:380:a120::9`・PSID offset `6`・CE 形式 `draft03` が自動で入ります |
+| **MAP-E CE Address Format** | `rfc`（RFC 7597）と `draft03`（draft-ietf-softwire-map-03）から選べます（Advanced mode で表示）。空欄ならプロファイルの値を使います。**OCN は `draft03` 形式です** |
+| **`mape_calc.sh`** | 6 番目の引数で CE 形式を指定できます |
 
 ### なぜ CE アドレスの形式が重要なのか
 
@@ -87,12 +79,12 @@ sh /usr/local/opnsense/scripts/OPNsense/dslite/mape_calc.sh \
 
 ## インストール（オフライン）
 
-本家の README にあるワンライナーは、TLS 証明書の検証を無効にして本家の最新版をダウンロードするので、**使わないことをおすすめします**。中身を確認したこのフォークを、手元からコピーしてインストールします。
+中身を確認したソースを、手元からコピーしてインストールします。
 
 **1. 作業用 PC で取得する**
 
 ```bash
-git clone -b ocn-mape https://github.com/kohei0018/ds-lite-opnsense.git
+git clone https://github.com/kawaii-not-kawaii/ds-lite-opnsense.git
 ```
 
 **2. OPNsense にコピーする**
@@ -196,18 +188,9 @@ IPv4 が `mape_calc.sh` で計算したアドレスになっていれば、MAP-E
 ## 注意
 
 - **自分の IPv6 プレフィックスや IPv4 アドレスは公開しないでください。** IPv6 プレフィックスは家庭ごとに固有で、しばらく変わらないことが多いため、設定やスクリーンショットを共有するときは伏せてください
-- 本家の更新を取り込むときは、差分を確認してから取り込んでください
-- 本家のリポジトリにはライセンスファイルがありません（このフォークを作った時点）
 - 動作の保証はありません。自己責任で使ってください
 
 ---
-
-## ブランチ
-
-| ブランチ | 内容 |
-|---|---|
-| `main` | 本家のコピー（変更なし） |
-| `ocn-mape` | 本家 ＋ OCN 対応の修正 |
 
 ## 参考資料
 

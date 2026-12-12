@@ -1,6 +1,6 @@
 # OPNsense DS-Lite / Fixed IP Plugin
 
-> 🇯🇵 このフォーク（`ocn-mape` ブランチ）は OCN バーチャルコネクト（MAP-E）に対応させたものです。日本語の説明は [README.ja.md](README.ja.md) を参照してください。
+> 🇯🇵 OCN バーチャルコネクト（MAP-E）の設定方法は [README.ja.md](README.ja.md) にあります。
 
 OPNsense plugin for Japanese ISP IPv4-over-IPv6 tunneling. Supports both **DS-Lite** (shared IPv4 / CG-NAT) and **Fixed IP** (dedicated public IPv4 via IPIP). HB46PP auto-provisioning lives on the [`hb46pp` branch](#branches); this branch configures Fixed IP manually.
 
@@ -13,7 +13,10 @@ OPNsense plugin for Japanese ISP IPv4-over-IPv6 tunneling. Supports both **DS-Li
 - **MAP-E (experimental)** — RFC 7597 address/port derivation with a real pf `map-e-portset` NAT rule
 - **Dashboard widget** — real-time tunnel status and health on the OPNsense lobby
 - **Health status & diagnostics** — composite HEALTHY/degraded state plus a structured endpoint-check panel (route, DNS, CE→AFTR, v4/v6 Internet, MTU/fragmentation, prefix update)
-- **Auto-reconfigure on prefix change** — rebuilds the tunnel on IPv6 (PD) renewal, not just at boot
+- **Follows prefix changes without downtime** — a renewal that changes nothing leaves the
+  running tunnel alone, and a new prefix moves it in place
+- **Self-repair** — every five minutes, puts back a missing tunnel, address or route
+- **Full-size upload packets** — no 1280-byte fragmentation, see [Performance](#performance)
 - **Auto-start on boot** — tunnel comes up automatically after reboot
 - **IPv6-only install** — works before the tunnel is up
 - **Package build** — produce a FreeBSD `.pkg` with `make pkg` for clean install/upgrade/uninstall
@@ -37,7 +40,7 @@ HB46PP describe the `hb46pp` branch.
 | v6 Connect (Asahi Net) | Yes | Yes | Yes |
 | freebit enabler | - | **Yes** | - |
 | Transix (Internet Multifeed) | Yes | Yes | Untested |
-| Xpass (ARTERIA Networks) | Yes | - | Untested |
+| Xpass (ARTERIA Networks) | Yes | Needs testers, see [Xpass](#xpass-fixed-ip) | Untested |
 | BIGLOBE IPv6 (IPIP) | - | Yes | Untested |
 | OCX Hikari Internet | - | Yes | Untested |
 
@@ -52,7 +55,7 @@ produces a tunnel that comes up perfectly and passes no traffic — see
   (`subnet`).
 - **Update-server auth** — `transix` and `enabler` take credentials as query parameters
   (`username`/`password` and `user`/`pass` respectively); the v6 Connect family uses
-  HTTP Basic.
+  HTTP Basic; Xpass uses both at once.
 
 ### Tested on
 
@@ -80,13 +83,13 @@ says so loudly when it does.
 **Main branch (DS-Lite + manual Fixed IP):**
 
 ```sh
-curl -6 -skL -o /tmp/install-dslite.sh "https://raw.githubusercontent.com/kawaii-not-kawaii/ds-lite-opnsense/main/os-dslite/install.sh" && sh /tmp/install-dslite.sh
+curl -6 -sfL -o /tmp/install-dslite.sh "https://raw.githubusercontent.com/kawaii-not-kawaii/ds-lite-opnsense/main/os-dslite/install.sh" && sh /tmp/install-dslite.sh
 ```
 
 **HB46PP branch (auto-provisioning, experimental):**
 
 ```sh
-curl -6 -skL -o /tmp/install-dslite.sh "https://raw.githubusercontent.com/kawaii-not-kawaii/ds-lite-opnsense/hb46pp/os-dslite-hb46pp/install.sh" && sh /tmp/install-dslite.sh
+curl -6 -sfL -o /tmp/install-dslite.sh "https://raw.githubusercontent.com/kawaii-not-kawaii/ds-lite-opnsense/hb46pp/os-dslite-hb46pp/install.sh" && sh /tmp/install-dslite.sh
 ```
 
 ### Offline, from a USB stick
@@ -207,8 +210,8 @@ menu to appear under Interfaces. A reboot is not required.
 > holds `gif0`, change it here — the plugin refuses to take over a device it did not
 > create and logs which unit is in the way. It does **not** pick a free unit for you.
 
-Then register your CE address once by hand, because the tunnel is not yet passing
-traffic and the automatic update runs only when the CE *changes*:
+The plugin registers your CE address when it starts. To do it by hand, for instance to see
+the provider's answer:
 
 ```sh
 # on the router, sourced from the CE address the plugin derived
@@ -219,6 +222,38 @@ curl -6 -s --interface <CE-address> "http://fcs.enabler.ne.jp/update?user=<user>
 The request goes out over native IPv6, not through the tunnel, which is why it works
 while the tunnel is dead. Providers register whatever source address they see, so the
 `--interface` bind is the part that matters.
+
+### Xpass fixed IP
+
+Xpass has no Interface ID. The tunnel source is the address your WAN already has, and the
+provider learns it from the update request, so the WAN must have a global IPv6 address of
+its own, not only a delegated prefix.
+
+1. Mode **Fixed IP**, ISP Profile **Xpass**. Auto does not detect it.
+2. **AFTR Endpoint**, **Fixed IPv4 Address** and **Update URL** from your provisioning mail.
+3. **Auth User** / **Auth Password** are the *Basic authentication* pair. **Xpass FQDN**,
+   **DDNS ID** and **DDNS Password** are separate values from the same mail.
+4. If the update server's certificate does not verify (self-signed or expired), enter its
+   **Server Key Pin**. The plugin then accepts exactly that server and sends the credentials
+   to nobody else. From the router, on the Xpass line:
+
+   ```sh
+   openssl s_client -connect <update-server>:443 </dev/null 2>/dev/null |
+     openssl x509 -pubkey -noout | openssl pkey -pubin -outform der |
+     openssl dgst -sha256 -binary | openssl base64
+   ```
+
+   Enter the result as `sha256//<result>`. If the server ever gets a new key, registration
+   fails with a warning in the log until you update the pin.
+
+The address is registered again every ten minutes, as Yamaha's reference script does, and
+only HTTP 200 counts as accepted. The tunnel also starts when a registration fails, because
+an earlier one may still be valid.
+
+> Nobody has run this version on a live Xpass line yet. The request format comes from
+> [Yamaha's documentation](https://www.rtpro.yamaha.co.jp/RT/docs/xpass/index.html) and two
+> users' working forks. Reports are welcome in
+> [issue #2](https://github.com/kawaii-not-kawaii/ds-lite-opnsense/issues/2).
 
 ### DS-Lite (shared IPv4)
 
@@ -239,6 +274,20 @@ so **basic outbound traffic works with no manual rules**. What you may still nee
 `nat on <tunnel> from any to any -> <fixed-ipv4>` is installed automatically when **Enable
 NAT** is on (the default). Leave OPNsense's outbound NAT on *Automatic*; do not add a
 manual outbound rule for the tunnel interface as well, or you get two translations.
+
+OPNsense applies its own Source NAT rules before the plugin's, so you can still add one for
+a special case, such as endpoint-independent UDP for game consoles.
+
+### Keeping a VLAN off the tunnel (VPN kill switch)
+
+If a VLAN may only use a VPN, you probably have a floating rule that blocks its network on
+the tunnel interface. **That rule does nothing unless you also list the network under NAT
+Exclusions** (Settings, advanced mode). Firewall rules are checked after NAT: the plugin's
+NAT rule has already replaced the VLAN's source address with your public one, so the block
+rule no longer matches.
+
+Excluded networks are never translated on the tunnel. The block rule then sees the real
+source, and even without one the packets carry a private address the provider drops.
 
 ### Interface settings that matter
 
@@ -309,7 +358,7 @@ happens. The plugin logs a warning when it detects this.
   so the next hop is not inside any attached subnet and OPNsense rejects it otherwise.
 - **Monitor IPs must be unique per gateway.** OPNsense rejects duplicates, and each
   monitor gets its own pinned host route.
-- The plugin re-pins that monitor host route on every rebuild. Without it, probes follow
+- The plugin re-pins that monitor host route whenever it is missing. Without it, probes follow
   the default route — which after a failover is a different WAN — and the tunnel would
   report healthy because something else answered, and never fail back.
 
@@ -358,21 +407,27 @@ The plugin implements this protocol to provide the same auto-provisioning experi
 - **MSS clamping**: pf `match … scrub (max-mss N)` on the tunnel, in both directions
 - **NAT**: pf masquerade via registered anchors
 - **Firewall**: Integrated with OPNsense's pf anchor system
-- **Boot & renewal**: Auto-starts via the `vpn` boot hook and reconfigures on IPv6
-  (PD) renewal via the `newwanip` hook filtered to the `inet6` family — so the tunnel
-  rebuilds when the delegated prefix changes on a v6-only WAN, not only at boot
-- **Credential handling**: prefix-update auth is passed via a mode-`0600` `netrc`
-  file, never on the `curl` command line, and only over HTTPS with certificate
-  verification unless **Allow Insecure Update URL** is explicitly enabled
+- **Boot & renewal**: Auto-starts via the `vpn` boot hook and runs on IPv6 (PD) renewal
+  via the `newwanip` hook filtered to the `inet6` family
+- **In-place changes**: every run compares the system with the configuration and changes
+  only what differs. The `gif` interface is rebuilt only when its IPv4 address changes, so
+  renewals do not drop connections, VPNs inside the tunnel or the monitor route
+- **Self-repair**: cron runs `configctl dslite check` every five minutes. It does nothing
+  when all is well and does not restart a tunnel you stopped yourself
+- **Credential handling**: credentials are passed to `curl` on stdin, never on its
+  command line, and only over HTTPS with certificate verification unless **Allow Insecure
+  Update URL** is explicitly enabled
 - **WAN alias lifecycle**: the tunnel-local `/128` is tracked in
   `/var/run/dslite_local_tunnel_v6` as `<device> <address>`; the alias is verified
   present before the tunnel is replaced, and stale aliases are removed when the
-  prefix, the mode, or the WAN device changes, and on teardown
+  prefix, the mode, or the WAN device changes, and on teardown. An address that was on
+  the WAN before the plugin is used but never removed
 - **Ownership tracking**: the tunnel interface and the default route we installed are
   recorded in `/var/run/dslite_owned_tunnel` and `/var/run/dslite_owned_route`, and
   teardown removes only what matches
-- **Fixed IP refresh**: registered as a cron job (`*/30`) via the plugin's `_cron()`
-  hook, running the `dslite prefix_update` configd action
+- **Fixed IP refresh**: the `dslite prefix_update` cron job (every 30 minutes, 10 for
+  Xpass) registers the address when it or the account has changed, and also when no IPv4
+  gets through the tunnel, in case the provider lost the registration
 
 ## Performance
 
@@ -407,6 +462,36 @@ for it and IPv6 does not. Expect roughly:
 
 Clients prefer IPv6 (RFC 6724), so dual-stack destinations already take the fast path.
 This is the cost of IPv4-over-IPv6, not a defect in the plugin or your hardware.
+
+### Full-size upload packets
+
+FreeBSD's `gif` splits every outgoing IPv6 packet into fragments of at most 1280 bytes,
+even when the path carries 1500. A full-size upload packet is 1500 bytes after
+encapsulation, so each one left as two, and the provider had to put them back together.
+That includes packets of a VPN running inside the tunnel.
+
+The plugin now sets the interface's `noclamp` flag. Same line, same server, 8-second iperf3
+uploads with 8 streams, alternating the setting:
+
+| | TCP retransmits | Packets fragmented | Throughput |
+|---|---|---|---|
+| Fragmenting (before) | 2,466 / 3,791 | ~1.6 million per run | 2.36 / 2.34 Gbps |
+| Full size (now) | 12 / 21 | 0 | 2.37 / 2.28 Gbps |
+
+Throughput was limited by something else here; what improves is loss. Providers that drop
+fragments should benefit most: an Xpass user measured a usable MTU of about 1236, which is
+what a tunnel looks like when only packets too small to be split get through.
+
+If large uploads stall after upgrading, the path to your provider carries less than 1500
+bytes: lower **MTU** and **TCP MSS Clamp**, or turn off **Full-Size Tunnel Packets**.
+
+### One core does all the receiving
+
+All tunnel traffic has the same two outer addresses, so the network card puts every received
+packet in the same queue, and one CPU core does the decapsulation, firewall and forwarding.
+On an i5-8500 a 2.3 Gbps download keeps that core 58% busy, which puts the limit for
+downloads near 4 Gbps. More cores do not help; a faster one does. Uploads spread over all
+cores.
 
 ### Measuring it without fooling yourself
 
@@ -463,7 +548,8 @@ port set  = A(a bits) | PSID(k bits) | j(m bits)  m = 16-a-k, j>0
 
 | Field | Source |
 |---|---|
-| Profile | Fills in the values constant across a service — currently `v6plus` (BR `2404:9200:225:100::64`, PSID offset **4**, not the RFC default of 6) |
+| Profile | Fills in the values constant across a service: `v6plus` (BR `2404:9200:225:100::64`, PSID offset **4**, not the RFC default of 6) or `OCN Virtual Connect` (BR `2001:380:a120::9`, offset 6, `draft03` address format) |
+| CE Address Format (advanced) | How the IPv4 address and PSID are placed in your tunnel address. A wrong one brings the tunnel up while the BR drops everything. If `v6plus` stays silent, try `draft03`: its format has not been confirmed on a live line |
 | Rule IPv6 / IPv4 prefix, EA-bits length | **Per-subscriber — you must supply these** |
 
 > **Why there is no rule table.** The VNEs do not publish their mapping rules;
@@ -474,15 +560,17 @@ port set  = A(a bits) | PSID(k bits) | j(m bits)  m = 16-a-k, j>0
 > constants, and **refuses to start when your delegated prefix does not fall
 > inside the configured rule** instead of guessing.
 
-> **OCN Virtual Connect will not work with a static rule.** Its MAP rules are
-> issued by a provisioning server and change; Yamaha's documentation states they
-> cannot be fixed in configuration. That needs the v6mig `map_e` client, which
-> belongs on the `hb46pp` branch. `v6plus`-style services, whose rules are static
-> per prefix, work here today.
+> **OCN Virtual Connect works with a hand-entered rule, until OCN changes it.** Its rules
+> come from a provisioning server whose protocol needs a private key, so the plugin cannot
+> fetch them. If OCN changes your rule or prefix, enter the new values.
+> [README.ja.md](README.ja.md) walks through the setup.
 
-Untested against a live MAP-E line — the derivation is verified against RFC 7597's
-own worked example and the published v6plus parameters, but the pf rule itself has
-only been checked for syntax.
+The OCN derivation was checked by kohei0018 against a commercial router on a live OCN line.
+v6plus is untested on a live line: its derivation is verified against RFC 7597's own worked
+example and the published parameters.
+
+IPv4 pings do not work through MAP-E, because pf does not keep their IDs inside your port
+set. TCP and UDP do, and the health check uses TCP in this mode.
 
 ## Health Status & Diagnostics
 
@@ -506,6 +594,10 @@ it on every tick, so the two classes of check have different freshness:
   in `/var/run/dslite_health_cache` for **30 seconds**, and invalidated whenever the
   tunnel's addresses or MTU change. Each probe waits up to **2000 ms**
   (`PING_WAIT_MS`); FreeBSD's `ping -W` is in milliseconds, so this is 2 seconds.
+- IPv4 probes go to an address whose route really uses the tunnel: the monitor address of
+  its gateway if there is one, otherwise the first of a few public resolvers. With a second
+  WAN that monitors 1.1.1.1, OPNsense pins that address to the second WAN, and a fixed
+  1.1.1.1 probe would report a dead tunnel as connected.
 - CE→AFTR reachability and IPv4 Internet are evaluated **independently**: an AFTR
   that filters ICMPv6 echo shows up as `ce_to_br` without falsely reporting the
   IPv4 path as down.
@@ -537,7 +629,7 @@ Diagnostics panel. Each check reports `ok` / `ng` / `skipped` / `not-configured`
 | `wan_alias` | The tunnel-local `/128` alias is present on WAN (Fixed IP) |
 | `ce_to_aftr` | IPv6 ping from the CE source to the AFTR/BR endpoint |
 | `prefix_update` | Stored result of the last prefix update is `good`/`nochg` and recent (Fixed IP) |
-| `internet_v4` / `internet_v6` | Ping 1.1.1.1 / 2606:4700:4700::1111 from tunnel/CE source |
+| `internet_v4` / `internet_v6` | Ping an IPv4 address routed through the tunnel / 2606:4700:4700::1111 |
 | `resolve_a` / `resolve_aaaa` | DNS A / AAAA resolution |
 | `mtu` | Configured MTU matches the interface MTU |
 | `mtu_probe` | DF ping at exact MTU (path-MTU sanity) |
@@ -547,7 +639,7 @@ Diagnostics panel. Each check reports `ok` / `ng` / `skipped` / `not-configured`
 > the last update (with its age, and `stale` when it is too old) rather than
 > contacting the ISP, so opening or refreshing the page never spends credentials or
 > changes provider-side state. To force a live update, use the **Run prefix update
-> now** button, or `configctl dslite prefix_update` from the shell.
+> now** button, or `configctl dslite prefix_register` from the shell.
 
 ## Troubleshooting
 
@@ -584,8 +676,8 @@ Outbound-only means the BR is discarding your packets. Almost always one of:
    explicitly rather than leaving it on Auto if your provider is misdetected.
 
 2. **The CE was never registered.** Register it by hand once — see
-   [Fixed IP](#fixed-ip--main-branch-manual). The plugin only re-registers when the CE
-   *changes*, so a first-time setup needs one manual call.
+   [Fixed IP](#fixed-ip--main-branch-manual), or press **Run prefix update now** under
+   Diagnostics.
 
 3. **The update URL is wrong.** A bare hostname returns an HTML page rather than the
    provider's status word. Check what came back:
@@ -644,10 +736,18 @@ make pkg PKG_VERSION=2026.07.25.1 \
 ```
 
 - Output packages are written to `os-dslite/dist/`.
-- Post-install restarts `configd`, clears UI caches, and pre-creates `gif0`.
+- Post-install restarts `configd`, clears UI caches and applies the configuration. Upgrading
+  does not interrupt a running tunnel.
 - `pkg delete os-dslite` stops the service and removes plugin files; it leaves your
   `//OPNsense/dslite` configuration in `config.xml` intact.
 - `make clean` removes build artifacts (`.pkgbuild/`, `dist/`).
+
+### Tests
+
+`os-dslite/tests/` holds quick checks that run anywhere with Python
+(`test_xpass.py`, `test_mape_ocn.sh`) and `freebsd_integration.sh`, which drives the real
+scripts on a FreeBSD kernel against a simulated provider. The last one takes over the
+machine's network configuration: use a disposable VM, never a firewall.
 
 ## References & Sources
 
@@ -662,7 +762,7 @@ make pkg PKG_VERSION=2026.07.25.1 \
 ## Uninstall
 
 ```sh
-curl -6 -skL -o /tmp/uninstall-dslite.sh "https://raw.githubusercontent.com/kawaii-not-kawaii/ds-lite-opnsense/hb46pp/os-dslite-hb46pp/uninstall.sh" && sh /tmp/uninstall-dslite.sh
+curl -6 -sfL -o /tmp/uninstall-dslite.sh "https://raw.githubusercontent.com/kawaii-not-kawaii/ds-lite-opnsense/main/os-dslite/uninstall.sh" && sh /tmp/uninstall-dslite.sh
 ```
 
 ## Compatibility
@@ -676,6 +776,13 @@ The health-check suite, `netrc`-based credential handling, WAN `/128` alias
 lifecycle, IPv6-renewal reconfigure pattern, and `.pkg` packaging were adapted from
 [unchained-llc/os-ocnfixedip](https://github.com/unchained-llc/os-ocnfixedip)
 (a downstream, OCN-focused fork of this project), used under the BSD 2-Clause license.
+So were the filter for usable WAN addresses and the rule never to remove an address the
+plugin did not add.
+
+OCN Virtual Connect support, the MAP-E address formats, the TCP health probe and the Japanese
+guide are by [kohei0018](https://github.com/kohei0018/ds-lite-opnsense). Xpass fixed-IP
+registration is by [hrko](https://github.com/hrko/ds-lite-opnsense), following the first
+working Xpass setup and field notes by [wjyzxcv](https://github.com/wjyzxcv/ds-lite-opnsense).
 
 ## License
 

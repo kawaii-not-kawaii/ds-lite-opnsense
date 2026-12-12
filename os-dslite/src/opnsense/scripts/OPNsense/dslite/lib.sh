@@ -26,11 +26,28 @@ STATE_PREFIX_UPDATE="/var/run/dslite_prefix_update_status"  # "<epoch> <rc> <cod
 # Deliberately NOT under /var/run: this records provider-side state, which
 # outlives a reboot. Losing it only costs one redundant registration, so /var/db
 # is the right trade even where RAM disks make it volatile.
-STATE_LAST_CE="/var/db/dslite_last_ce"                  # "<ce address>"
+STATE_LAST_CE="/var/db/dslite_last_ce"                  # "<ce address> <account id>"
 
 # Maximum age of a prefix-update result before health reports it as stale.
 # Must be comfortably larger than the cron interval in dslite_cron().
 PREFIX_UPDATE_MAX_AGE=5400
+
+# Present while an administrator has stopped the service by hand. The periodic
+# check must not bring a deliberately stopped tunnel back up.
+STATE_STOPPED="/var/run/dslite_stopped"
+
+LOCK_FILE="/var/run/dslite_configure.lock"
+
+# Serialize everything that changes the tunnel: rc.newwanipv6, a config save,
+# the service control and cron can all fire at once. Re-executes the calling
+# script under lockf(1). Call as: dslite_lock "$0" "$@"
+dslite_lock() {
+    [ -z "${DSLITE_CONFIGURE_LOCKED}" ] || return 0
+    [ -x /usr/bin/lockf ] || return 0
+    DSLITE_CONFIGURE_LOCKED=1
+    export DSLITE_CONFIGURE_LOCKED
+    exec /usr/bin/lockf -k -t 120 "${LOCK_FILE}" "$@"
+}
 
 # Known ISP AFTR addresses (fallback only - prefer auto-detection)
 AFTR_TRANSIX="2001:c28:5:301::11"
@@ -84,18 +101,15 @@ ocn|2001:380:a120::9|6|draft03
 "
 
 # Look up a MAP-E profile. Sets MAPE_P_BR, MAPE_P_OFFSET and MAPE_P_CEFMT.
-# Uses a temp file rather than a pipe: a piped while-loop runs in a subshell,
-# so assignments to the caller's variables would be lost (same reason
-# detect_aftr_from_prefix does this).
+# Fed by a here-document, not a pipe: a piped while-loop runs in a subshell and
+# would lose the assignments.
 mape_profile_lookup() {
-    local want="$1" name br offset cefmt tmpfile
+    local want="$1" name br offset cefmt
     MAPE_P_BR=""
     MAPE_P_OFFSET=""
     MAPE_P_CEFMT=""
     [ -n "${want}" ] || return 1
 
-    tmpfile="/tmp/dslite_mape_profiles.tmp"
-    printf '%s\n' "${MAPE_PROFILES}" > "${tmpfile}"
     while IFS='|' read -r name br offset cefmt; do
         [ -n "${name}" ] || continue
         if [ "${name}" = "${want}" ]; then
@@ -104,8 +118,9 @@ mape_profile_lookup() {
             MAPE_P_CEFMT="${cefmt}"
             break
         fi
-    done < "${tmpfile}"
-    rm -f "${tmpfile}"
+    done <<MAPEOF
+${MAPE_PROFILES}
+MAPEOF
 
     [ -n "${MAPE_P_BR}" ]
 }
@@ -201,118 +216,34 @@ config_get() {
     /usr/local/bin/xmllint --xpath "string(${xpath})" "${CONFIG_XML}" 2>/dev/null
 }
 
-# Convert an IPv6 address to a fully expanded 32-char hex string
-# e.g. 2405:6580:1200:: -> 240565869c00000000000000000000000
-ipv6_to_hex() {
-    local addr="$1"
-    # Remove prefix length if present
-    addr=$(echo "${addr}" | sed 's|/.*||')
-    # Use printf through a small python one-liner for reliable expansion
-    # Fallback to manual expansion if python not available
-    if command -v python3 >/dev/null 2>&1; then
-        python3 -c "
-import sys, ipaddress
-a = ipaddress.ip_address(sys.argv[1])
-print(format(int(a), '032x'))
-" "${addr}" 2>/dev/null
-        return
-    fi
-    # Manual expansion: replace :: with enough 0s, then expand each group
-    echo "${addr}" | awk -F: '{
-        # Count non-empty groups
-        n = 0; for(i=1;i<=NF;i++) if($i!="") n++
-        out = ""
-        for(i=1;i<=NF;i++) {
-            if($i == "" && i>1 && i<NF) {
-                for(j=0;j<8-n;j++) out = out "0000"
-            } else if($i != "") {
-                out = out sprintf("%04s", $i)
-            }
-        }
-        gsub(/ /, "0", out)
-        print out
-    }'
-}
-
-# Check if an IPv6 address matches a prefix
-# Usage: ipv6_prefix_match "address" "prefix/len"
-ipv6_prefix_match() {
-    local addr_hex prefix_hex
-    local addr="$1"
-    local prefix="$2"
-    local prefixlen=$(echo "${prefix}" | sed 's|.*/||')
-    local prefixaddr=$(echo "${prefix}" | sed 's|/.*||')
-
-    addr_hex=$(ipv6_to_hex "${addr}")
-    prefix_hex=$(ipv6_to_hex "${prefixaddr}")
-
-    if [ -z "${addr_hex}" ] || [ -z "${prefix_hex}" ]; then
-        return 1
-    fi
-
-    # Compare the first prefixlen/4 hex chars (rough, works for /16,/24,/28,/30,/32)
-    local hexchars=$(( prefixlen / 4 ))
-    local addr_part=$(echo "${addr_hex}" | cut -c1-${hexchars})
-    local prefix_part=$(echo "${prefix_hex}" | cut -c1-${hexchars})
-
-    [ "${addr_part}" = "${prefix_part}" ]
-}
-
-# Auto-detect AFTR address from delegated prefix using prefix-to-AFTR mapping
-# This is the primary discovery mechanism for Japanese DS-Lite ISPs
+# Auto-detect the AFTR address from the delegated prefix using AFTR_MAP.
+# Done in one python process with real prefix arithmetic. The previous version
+# started two per table row, and compared whole hex digits, so 2409:10::/30
+# actually matched a /28.
 detect_aftr_from_prefix() {
-    local pd_prefix="$1"
-    if [ -z "${pd_prefix}" ]; then
-        return 1
-    fi
-
-    local prefix_addr
-    prefix_addr=$(echo "${pd_prefix}" | sed 's|/.*||')
-
-    # Write map to temp file and use redirect instead of pipe
-    # (pipe creates subshell which loses echo output)
-    local _result=""
-    local _tmpfile="/tmp/dslite_aftr_map.tmp"
-    echo "${AFTR_MAP}" > "${_tmpfile}"
-    while IFS='|' read -r map_prefix map_aftr; do
-        # Skip empty lines
-        [ -z "${map_prefix}" ] && continue
-        # Remove leading/trailing whitespace
-        map_prefix=$(echo "${map_prefix}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
-        map_aftr=$(echo "${map_aftr}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
-        [ -z "${map_prefix}" ] && continue
-
-        if ipv6_prefix_match "${prefix_addr}" "${map_prefix}"; then
-            _result="${map_aftr}"
-            break
-        fi
-    done < "${_tmpfile}"
-    rm -f "${_tmpfile}"
-
-    if [ -n "${_result}" ]; then
-        echo "${_result}"
-        return 0
-    fi
-    return 1
+    [ -n "$1" ] || return 1
+    python3 - "$1" "${AFTR_MAP}" <<'PYEOF' 2>/dev/null
+import sys, ipaddress
+addr = ipaddress.ip_address(sys.argv[1].split('/')[0])
+for row in sys.argv[2].split():
+    prefix, aftr = row.split('|')
+    if addr in ipaddress.ip_network(prefix):
+        print(aftr)
+        sys.exit(0)
+sys.exit(1)
+PYEOF
 }
 
 # Try DNS resolution for AFTR hostname
 resolve_aftr_dns() {
-    local hostname="$1"
-    if [ -z "${hostname}" ]; then
-        return 1
-    fi
-
-    # Use drill (available on FreeBSD/OPNsense)
     local result
-    result=$(drill AAAA "${hostname}" 2>/dev/null | grep -A1 "ANSWER SECTION" | \
-        grep "AAAA" | awk '{print $NF}' | head -1)
+    [ -n "$1" ] || return 1
 
-    if [ -n "${result}" ]; then
-        echo "${result}"
-        return 0
-    fi
-    return 1
+    # Match the record type column, so a CNAME in front of the AAAA is fine and
+    # the question section (";; name IN AAAA") is not mistaken for an answer.
+    result=$(drill AAAA "$1" 2>/dev/null | awk '$1 !~ /^;/ && $4 == "AAAA" {print $5; exit}')
+    [ -n "${result}" ] || return 1
+    echo "${result}"
 }
 
 # Get DS-Lite configuration values
@@ -327,6 +258,8 @@ get_config() {
     MTU=$(config_get "//OPNsense/dslite/mtu")
     MSS_CLAMP=$(config_get "//OPNsense/dslite/mss_clamp")
     NAT_ENABLED=$(config_get "//OPNsense/dslite/nat_enabled")
+    NAT_EXCLUDE=$(config_get "//OPNsense/dslite/nat_exclude")
+    FULL_SIZE=$(config_get "//OPNsense/dslite/full_size")
     FIXEDIP_ALLOW_INSECURE=$(config_get "//OPNsense/dslite/fixedip_allow_insecure")
 
     # Read here as well as in configure.sh: fixedip_provider() resolves the
@@ -351,61 +284,72 @@ get_config() {
     NAT_ENABLED="${NAT_ENABLED:-1}"
     FIXEDIP_ALLOW_INSECURE="${FIXEDIP_ALLOW_INSECURE:-0}"
 
-    # AFTR discovery priority:
-    # 1. Explicit address in config (user override)
-    # 2. Auto-detect from PD prefix (prefix-to-AFTR mapping)
-    # 3. DNS resolution of AFTR hostname
-    # 4. ISP profile hardcoded fallback
-    if [ -z "${AFTR_ADDRESS}" ]; then
-        # Try auto-detection from PD prefix
-        local pd_prefix
-        pd_prefix=$(get_pd_prefix)
-        if [ -n "${pd_prefix}" ]; then
-            local detected
-            detected=$(detect_aftr_from_prefix "${pd_prefix}")
-            if [ -n "${detected}" ]; then
-                AFTR_ADDRESS="${detected}"
-                logger -t dslite "Auto-detected AFTR ${AFTR_ADDRESS} from prefix ${pd_prefix}"
-            fi
-        fi
-    fi
+    FULL_SIZE="${FULL_SIZE:-1}"
 
-    if [ -z "${AFTR_ADDRESS}" ] && [ -n "${AFTR_HOSTNAME}" ]; then
-        # Try DNS resolution
-        local resolved
-        resolved=$(resolve_aftr_dns "${AFTR_HOSTNAME}")
-        if [ -n "${resolved}" ]; then
-            AFTR_ADDRESS="${resolved}"
-            logger -t dslite "Resolved AFTR ${AFTR_ADDRESS} from hostname ${AFTR_HOSTNAME}"
-        fi
-    fi
-
-    if [ -z "${AFTR_ADDRESS}" ]; then
-        # Fallback to ISP profile hardcoded address
-        case "${ISP_PROFILE}" in
-            transix)  AFTR_ADDRESS="${AFTR_TRANSIX}" ;;
-            xpass)    AFTR_ADDRESS="${AFTR_XPASS}" ;;
-            v6connect) AFTR_ADDRESS="${AFTR_V6CONNECT}" ;;
-        esac
-        if [ -n "${AFTR_ADDRESS}" ]; then
-            logger -t dslite "Using fallback AFTR ${AFTR_ADDRESS} from ISP profile ${ISP_PROFILE}"
-        fi
-    fi
+    # The AFTR of the other modes comes from their own fields.
+    AFTR_SOURCE=""
+    [ "$(get_mode)" = "dslite" ] && discover_aftr
+    return 0
 }
 
-# Get the WAN interface's global IPv6 address
-get_wan_ipv6() {
-    local wan_if
-    # Resolve OPNsense interface name to real device name
-    wan_if=$(config_get "//interfaces/${WAN_INTERFACE}/if")
-    if [ -z "${wan_if}" ]; then
-        wan_if="${WAN_INTERFACE}"
+# Fill in AFTR_ADDRESS for DS-Lite mode, and AFTR_SOURCE with how it was found.
+# Does not log: the status page calls this every five seconds.
+#   1. Explicit address in config (user override)
+#   2. Auto-detect from PD prefix (prefix-to-AFTR mapping)
+#   3. DNS resolution of AFTR hostname
+#   4. ISP profile hardcoded fallback
+discover_aftr() {
+    if [ -n "${AFTR_ADDRESS}" ]; then
+        AFTR_SOURCE="configuration"
+        return 0
     fi
 
-    # Get the first global scope IPv6 address
-    ifconfig "${wan_if}" 2>/dev/null | \
-        grep "inet6" | grep -v "fe80" | grep -v "::1" | \
-        head -1 | awk '{print $2}' | sed 's/%.*$//'
+    AFTR_ADDRESS=$(detect_aftr_from_prefix "$(get_pd_prefix)")
+    if [ -n "${AFTR_ADDRESS}" ]; then
+        AFTR_SOURCE="delegated prefix"
+        return 0
+    fi
+
+    AFTR_ADDRESS=$(resolve_aftr_dns "${AFTR_HOSTNAME}")
+    if [ -n "${AFTR_ADDRESS}" ]; then
+        AFTR_SOURCE="hostname ${AFTR_HOSTNAME}"
+        return 0
+    fi
+
+    case "${ISP_PROFILE}" in
+        transix)   AFTR_ADDRESS="${AFTR_TRANSIX}" ;;
+        xpass)     AFTR_ADDRESS="${AFTR_XPASS}" ;;
+        v6connect) AFTR_ADDRESS="${AFTR_V6CONNECT}" ;;
+    esac
+    AFTR_SOURCE="ISP profile ${ISP_PROFILE}"
+}
+
+# The WAN's own global IPv6 address, empty when it has none.
+get_wan_ipv6() {
+    ifconfig "$(get_wan_if_device)" 2>/dev/null | usable_global_v6 "$(managed_alias_address)" | head -1
+}
+
+# The /128 this plugin put on the WAN, empty when there is none.
+managed_alias_address() {
+    local ALIAS_DEV ALIAS_ADDR
+    read_alias_state && printf '%s' "${ALIAS_ADDR}"
+}
+
+# Read ifconfig output on stdin, print each usable global IPv6 address except
+# the one given. (Address-state filter ported from unchained-llc/os-ocnfixedip,
+# BSD-2-Clause.)
+#
+# Leaving out our own alias is essential. On a WAN that only requests a prefix
+# it is the only global address there, so treating it as "the WAN's address"
+# derives the next CE address from the previous one: after the ISP hands out a
+# new prefix, the tunnel would stay on the old one until a reboot.
+usable_global_v6() {
+    awk -v skip="$1" '
+        $1 == "inet6" && $2 ~ /^[23][0-9a-f][0-9a-f][0-9a-f]:/ {
+            if ($2 == skip) next
+            if ($0 ~ /(tentative|duplicated|deprecated|temporary|detached)/) next
+            print $2
+        }'
 }
 
 # ---------------------------------------------------------------------------
@@ -434,7 +378,7 @@ fixedip_provider() {
     local pd detected
 
     case "${ISP_PROFILE}" in
-        xpass) echo "xpass" ; return ;;
+        xpass)   echo "xpass" ; return ;;
         transix) echo "transix" ; return ;;
         enabler) echo "enabler" ; return ;;
         auto)    ;;
@@ -560,52 +504,30 @@ print(str(ipaddress.ip_address(combined)))
 
 # Get DHCPv6-PD prefix from OPNsense temp files or interface addresses
 get_pd_prefix() {
-    local wan_if
-    wan_if=$(config_get "//interfaces/${WAN_INTERFACE}/if")
-    wan_if="${wan_if:-${WAN_INTERFACE}}"
+    local wan_if file addr
+    wan_if=$(get_wan_if_device)
 
-    # Method 1: OPNsense stores DHCPv6-PD prefix in /tmp/<if>_prefixv6
-    local prefix_file="/tmp/${wan_if}_prefixv6"
-    if [ -f "${prefix_file}" ]; then
-        cat "${prefix_file}" 2>/dev/null | head -1 | grep -o '[0-9a-f:]*::/[0-9]*'
-        return
-    fi
+    # Method 1: OPNsense stores the prefix in /tmp/<if>_prefixv6. Where exactly
+    # is ifctl's business. Never call it without -l: the same options without it
+    # DELETE the stored prefix and its null route.
+    for file in "/tmp/${wan_if}_prefixv6" $(/usr/local/sbin/ifctl -i "${wan_if}" -6pd -l 2>/dev/null); do
+        [ -s "${file}" ] || continue
+        grep -o '[0-9a-f:]*::/[0-9]*' "${file}" | head -1
+        return 0
+    done
 
-    # Method 2: query ifctl for PD info
-    local ifctl_result
-    ifctl_result=$(/usr/local/sbin/ifctl -i "${wan_if}" -6pd -l 2>/dev/null)
-    if [ -n "${ifctl_result}" ] && [ -f "${ifctl_result}" ]; then
-        cat "${ifctl_result}" 2>/dev/null | head -1 | grep -o '[0-9a-f:]*::/[0-9]*'
-        return
-    fi
-
-    # Method 3: Derive prefix from global IPv6 on any interface
-    # NTT IPoE delegates PD to LAN, so check all interfaces for a global address
-    # and extract the /56 prefix from it
-    local global_addr
-    global_addr=$(ifconfig -a 2>/dev/null | grep "inet6 2" | grep -v "fe80" | grep -v "::1" | \
-        head -1 | awk '{print $2}' | sed 's/%.*$//')
-    if [ -n "${global_addr}" ] && command -v python3 >/dev/null 2>&1; then
-        python3 -c "
+    # Method 2: take the /56 around a global address on the WAN or on an
+    # interface that tracks it. Not on just any interface: another WAN's address
+    # would move a working tunnel to a prefix that is not ours.
+    addr=$(for wan_if in "${wan_if}" $(/usr/local/bin/xmllint --xpath \
+            "//interfaces/*[track6-interface='${WAN_INTERFACE}']/if/text()" "${CONFIG_XML}" 2>/dev/null); do
+        ifconfig "${wan_if}" 2>/dev/null
+    done | usable_global_v6 "$(managed_alias_address)" | head -1)
+    [ -n "${addr}" ] || return 0
+    python3 -c '
 import sys, ipaddress
-addr = ipaddress.ip_address(sys.argv[1])
-# Extract /56 network prefix
-net = ipaddress.ip_network(str(addr) + '/56', strict=False)
-print(str(net))
-" "${global_addr}" 2>/dev/null
-        return
-    fi
-
-    # Method 3 fallback without python: rough extraction
-    if [ -n "${global_addr}" ]; then
-        # Take the first 14 hex chars (56 bits = 14 nibbles) of expanded address
-        local prefix_part
-        prefix_part=$(echo "${global_addr}" | sed 's/::.*//; s/:[0-9a-f]*:[0-9a-f]*:[0-9a-f]*$//')
-        if [ -n "${prefix_part}" ]; then
-            echo "${prefix_part}::/56"
-            return
-        fi
-    fi
+print(ipaddress.ip_network(sys.argv[1] + "/56", strict=False))
+' "${addr}" 2>/dev/null
 }
 
 # Check if tunnel interface exists and is configured
@@ -639,7 +561,7 @@ get_expected_aftr() {
     mode=$(get_mode)
     case "${mode}" in
         fixedip)
-            config_get "//OPNsense/dslite/fixedip_aftr"
+            printf '%s' "${FIXEDIP_AFTR}"
             ;;
         mape)
             br=$(config_get "//OPNsense/dslite/mape_br")
@@ -666,11 +588,10 @@ get_expected_aftr() {
 # Writes the response body to stdout. Returns curl's exit status, or 2 when the
 # request was refused because credentials would have been sent insecurely.
 #
-# Credentials go through a mode-0600 netrc so they never appear in argv, and
-# certificate verification is never disabled for an https:// endpoint.
+# Certificate verification is never disabled for an https:// endpoint.
 dslite_authed_get() {
     local url="$1" user="$2" pass="$3" allow="$4" source_addr="$5"
-    local netrc out rc sep
+    local sep
 
     [ -n "${url}" ] || return 2
 
@@ -694,6 +615,9 @@ dslite_authed_get() {
     # registration from the source address, so an unbound request would either
     # be rejected or register the wrong address; harmless for providers that
     # ignore it.
+    #
+    # URL and credentials go to curl on stdin, never in argv where any local
+    # user could read them, and -q keeps root's .curlrc from weakening anything.
     if [ "$(fixedip_auth_style)" = "query" ]; then
         # Providers publish the endpoint with its own query string attached
         # (enabler's provisioning mail gives ".../update?user=...&pass=..."),
@@ -704,24 +628,22 @@ dslite_authed_get() {
             *)    sep="?" ;;
         esac
         set -- $(fixedip_auth_params)
-        out=$(curl -6 -s --connect-timeout 5 --max-time 20 \
-              ${source_addr:+--interface "${source_addr}"} \
-              "${url}${sep}${1}=$(urlencode "${user}")&${2}=$(urlencode "${pass}")" 2>&1)
-        rc=$?
+        url="${url}${sep}${1}=$(urlencode "${user}")&${2}=$(urlencode "${pass}")"
+        printf 'url = "%s"\n' "$(curl_quote "${url}")"
     else
-        netrc=$(umask 077; mktemp /tmp/dslite-netrc.XXXXXX) || return 2
-        chmod 600 "${netrc}"
-        printf 'default\nlogin %s\npassword %s\n' "${user}" "${pass}" > "${netrc}"
+        printf 'url = "%s"\nuser = "%s"\n' "$(curl_quote "${url}")" "$(curl_quote "${user}:${pass}")"
+    fi | curl -q -6 -s --connect-timeout 5 --max-time 20 --max-filesize 65536 \
+              ${source_addr:+--interface "${source_addr}"} --config - 2>/dev/null
+}
 
-        out=$(curl -6 -s --connect-timeout 5 --max-time 20 \
-              ${source_addr:+--interface "${source_addr}"} \
-              --netrc-file "${netrc}" "${url}" 2>&1)
-        rc=$?
-        rm -f "${netrc}"
-    fi
+# Escape a value for a double-quoted string in a curl config file.
+curl_quote() {
+    printf '%s' "$1" | tr -d '\000-\037' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
+}
 
-    printf '%s' "${out}"
-    return ${rc}
+# Spell an IPv6 address the way ifconfig prints it, so the two can be compared.
+v6_normalize() {
+    python3 -c 'import sys, ipaddress; print(ipaddress.IPv6Address(sys.argv[1]))' "$1" 2>/dev/null
 }
 
 # Percent-encode a credential for use in a query string. Passwords are operator
@@ -744,6 +666,20 @@ urlencode() {
     printf '%s' "${out}"
 }
 
+# Which address was last accepted, and by which account: the same address still
+# has to be registered after a change of provider or contract.
+registration_id() {
+    printf '%s %s' "$1" "$(printf '%s %s' "$2" "$3" | sha256 -q)"
+}
+
+already_registered() {
+    [ -n "$1" ] && [ "$(registration_id "$@")" = "$(cat "${STATE_LAST_CE}" 2>/dev/null)" ]
+}
+
+remember_registration() {
+    (umask 077; registration_id "$@" > "${STATE_LAST_CE}")
+}
+
 # Register the CE address with the provider, but only when it actually changed.
 #
 # The provider binds the fixed IPv4 to whatever CE it last saw, so re-sending an
@@ -751,15 +687,15 @@ urlencode() {
 # server. The periodic job runs every 30 minutes; without this guard that is ~48
 # registrations a day for a value that changes on the order of never.
 #
-# Usage: fixedip_register_if_changed <url> <user> <pass> <allow_insecure> <ce>
+# "force" = 1 registers regardless, for a tunnel that has stopped passing IPv4.
+# Usage: fixedip_register_if_changed <url> <user> <pass> <allow_insecure> <ce> [force]
 fixedip_register_if_changed() {
-    local url="$1" user="$2" pass="$3" allow="$4" ce="$5"
-    local last out rc code
+    local url="$1" user="$2" pass="$3" allow="$4" ce="$5" force="$6"
+    local out rc code
 
     [ -n "${url}" ] && [ -n "${user}" ] || return 0
 
-    last=$(cat "${STATE_LAST_CE}" 2>/dev/null)
-    if [ -n "${ce}" ] && [ "${ce}" = "${last}" ]; then
+    if [ "${force}" != "1" ] && already_registered "${ce}" "${url}" "${user}"; then
         # Still stamp the result. Health ages the stored outcome out and reports
         # "stale" past PREFIX_UPDATE_MAX_AGE, so a deliberately skipped call must
         # not be indistinguishable from an updater that has stopped running.
@@ -767,18 +703,19 @@ fixedip_register_if_changed() {
         return 0
     fi
 
-    logger -t dslite "CE changed (${last:-none} -> ${ce}), registering with ${url}"
+    logger -t dslite "Registering CE address ${ce} with the provider"
     out=$(dslite_authed_get "${url}" "${user}" "${pass}" "${allow}" "${ce}")
     rc=$?
-    code=$(printf '%s' "${out}" | awk '{print $1; exit}')
+    # Only the result word: the body is whatever the far end chose to send.
+    code=$(printf '%s' "${out}" | tr -cd '[:alnum:] \n_-' | awk '{print substr($1, 1, 32); exit}')
     write_prefix_update_state "${rc}" "${code}"
-    logger -t dslite "Prefix update response: ${out}"
+    logger -t dslite "Prefix update result: ${code:-none} (curl exit ${rc})"
 
     # Only remember a CE the provider actually accepted, so a failure retries on
     # the next tick instead of being latched as done.
     if [ "${rc}" = "0" ]; then
         case "${code}" in
-            good|nochg|OK|ok) printf '%s\n' "${ce}" > "${STATE_LAST_CE}" ;;
+            good|nochg|OK|ok) remember_registration "${ce}" "${url}" "${user}" ;;
         esac
     fi
 
@@ -865,13 +802,25 @@ manage_wan_alias() {
         fi
     fi
 
-    if ! iface_has_v6 "${wan_if}" "${new_v6}"; then
+    # An address that was there before us (static, SLAAC, the admin's own alias)
+    # is used but never recorded, so it is never removed either.
+    # (From unchained-llc/os-ocnfixedip.)
+    if iface_has_v6 "${wan_if}" "${new_v6}"; then
+        [ "$(managed_alias_address)" = "${new_v6}" ] || rm -f "${STATE_LOCAL_V6}"
+        return 0
+    else
         ifconfig "${wan_if}" inet6 "${new_v6}"/128 alias 2>/dev/null
         if ! iface_has_v6 "${wan_if}" "${new_v6}"; then
             logger -t dslite "ERROR: failed to add WAN /128 alias ${new_v6} on ${wan_if}"
             return 1
         fi
         logger -t dslite "Added WAN /128 alias ${new_v6} on ${wan_if}"
+        # Nothing can send from the address until duplicate detection is done.
+        local i
+        for i in 1 2 3 4 5; do
+            ifconfig "${wan_if}" | grep -F "inet6 ${new_v6} " | grep -q tentative || break
+            sleep 1
+        done
     fi
 
     printf '%s %s\n' "${wan_if}" "${new_v6}" > "${STATE_LOCAL_V6}"
@@ -1032,4 +981,57 @@ remove_owned_default_route() {
         logger -t dslite "Removed the DS-Lite default route (${kind} ${sgw} ${sif})"
     fi
     rm -f "${STATE_OWNED_ROUTE}"
+}
+
+# True when the tunnel's default route is the one we recorded and still in place.
+owned_default_route_live() {
+    local kind sgw sif
+    [ -f "${STATE_OWNED_ROUTE}" ] || return 1
+    read -r kind sgw sif < "${STATE_OWNED_ROUTE}" || return 1
+    [ "${sif}" = "${TUNNEL_IF}" ] || return 1
+    [ "$(route_interface default)" = "${TUNNEL_IF}" ]
+}
+
+# The interface the kernel would use for an IPv4 destination.
+route_interface() {
+    route -n get "$1" 2>/dev/null | awk '/interface:/ {print $2; exit}'
+}
+
+# True when <address> has its own host route through the tunnel.
+host_route_on_tunnel() {
+    route -n get "$1" 2>/dev/null | awk -v a="$1" -v i="${TUNNEL_IF}" '
+        /destination:/ {d = $2} /interface:/ {n = $2}
+        END {exit !(d == a && n == i)}'
+}
+
+# An IPv4 address whose probes really leave through the tunnel, empty when none
+# does.
+#
+# ping -S only sets the source address, it does not choose the route. Each
+# OPNsense gateway pins its monitor address to its own WAN, so with a second WAN
+# monitoring 1.1.1.1 a fixed 1.1.1.1 probe tests that WAN and calls a dead
+# tunnel connected. The tunnel gateway's own monitor comes first, because it
+# stays pinned here even after a failover.
+tunnel_probe_target() {
+    local t
+    for t in $(opnsense_gateway_monitor) 1.1.1.1 9.9.9.9 8.8.8.8 1.0.0.1 8.8.4.4; do
+        if [ "$(route_interface "${t}")" = "${TUNNEL_IF}" ]; then
+            printf '%s' "${t}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# One IPv4 probe through the tunnel. Usage: tunnel_ipv4_probe <source> <target>
+#
+# MAP-E is probed with a TCP connection to port 53, which every target above
+# answers: pf's map-e-portset does not constrain ICMP echo IDs, so the BR drops
+# pings while TCP and UDP work. (Found by kohei0018.)
+tunnel_ipv4_probe() {
+    if [ "$(get_mode)" = "mape" ]; then
+        nc -n -z -w 2 -s "$1" "$2" 53 >/dev/null 2>&1
+    else
+        ping -c 1 -W "${PING_WAIT_MS}" -S "$1" "$2" >/dev/null 2>&1
+    fi
 }

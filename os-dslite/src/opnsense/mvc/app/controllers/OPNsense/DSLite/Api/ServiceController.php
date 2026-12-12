@@ -38,9 +38,12 @@ class ServiceController extends ApiMutableServiceControllerBase
         }
 
         $backend = new Backend();
-        $backend->configdRun('dslite configure');
+        $response = trim($backend->configdRun('dslite configure'));
 
-        return ['result' => 'ok'];
+        /* which jobs exist depends on the mode, the provider and "enabled" */
+        $backend->configdRun('cron restart');
+
+        return ['result' => $response === 'OK' ? 'ok' : 'failed'];
     }
 
     public function statusAction()
@@ -71,8 +74,8 @@ class ServiceController extends ApiMutableServiceControllerBase
         }
 
         $backend = new Backend();
-        $backend->configdRun('dslite prefix_update');
+        $response = trim($backend->configdRun('dslite prefix_register'));
 
-        return ['result' => 'ok'];
+        return ['result' => $response === 'OK' ? 'ok' : 'failed'];
     }
 }

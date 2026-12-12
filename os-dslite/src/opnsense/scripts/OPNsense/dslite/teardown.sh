@@ -18,6 +18,11 @@ fi
 
 . "${SCRIPT_DIR}/lib.sh"
 
+dslite_lock "$0" "$@"
+
+# "stop" is the administrator's own action; a teardown inside a restart is not.
+[ "$1" = "stop" ] && : > "${STATE_STOPPED}"
+
 get_config
 
 logger -t dslite "Tearing down DS-Lite tunnel"
@@ -56,8 +61,7 @@ if ! remove_wan_alias "$(get_wan_if_device)"; then
     rc=1
 fi
 
-# Cleanup temp files
-rm -f /tmp/dslite_nat.conf /tmp/dslite_fw.conf /var/run/dslite_health_cache
+rm -f /var/run/dslite_health_cache
 
 logger -t dslite "DS-Lite teardown complete"
 exit ${rc}

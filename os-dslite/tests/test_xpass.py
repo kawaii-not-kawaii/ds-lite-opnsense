@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 import io
 from urllib.parse import parse_qs, urlsplit
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location('xpass', ROOT / 'os-dslite/src/opnsense/scripts/OPNsense/dslite/xpass.py')
 xpass = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(xpass)
@@ -38,6 +38,18 @@ class XpassTest(unittest.TestCase):
             xpass.select_source(output, '2001:db8::3')
         with self.assertRaises(ValueError):
             xpass.select_source('inet6 fe80::1')
+
+    def test_managed_alias_is_not_a_candidate(self):
+        output = 'inet6 2001:db8::1\ninet6 2001:db8::2'
+        self.assertEqual(xpass.select_source(output, exclude='2001:db8::2'), self.source)
+
+    def test_server_pin(self):
+        pin = 'sha256//' + 'A' * 43 + '='
+        config = xpass.request_config(dict(self.cfg, xpass_server_pin=pin), self.source)
+        self.assertIn('insecure\npinnedpubkey = "' + pin + '"', config)
+        for bad in ['sha256//short=', pin + '\nurl = "http://x"', 'md5//x']:
+            with self.subTest(pin=bad), self.assertRaises(ValueError):
+                xpass.request_config(dict(self.cfg, xpass_server_pin=bad), self.source)
 
     def test_query_fields_and_escaping(self):
         config = xpass.request_config(self.cfg, self.source)

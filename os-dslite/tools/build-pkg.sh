@@ -112,10 +112,9 @@ rm -rf /tmp/opnsense_*cache* >/dev/null 2>&1 || true
 # disabled would claim an interface name that may belong to another consumer,
 # and would make it impossible to tell our tunnel apart from theirs later.
 
-# Restore the tunnel when the plugin is enabled. pkg runs the new post-install
-# last for both a fresh install and an upgrade (new pre-install, old
-# pre-deinstall, replace files, new post-install), so this is also what brings
-# the tunnel back after "pkg upgrade" stopped it. A disabled plugin is left
+# Apply the configuration when the plugin is enabled. Versions before 2026.12
+# stop the tunnel while they are being replaced, so after upgrading from one of
+# those this is also what brings it back. A disabled plugin is left
 # alone: configure.sh tears down instead of starting.
 if /usr/local/bin/xmllint --xpath "string(//OPNsense/dslite/enabled)" /conf/config.xml 2>/dev/null | grep -q '^1\$'; then
   attempt=0
@@ -131,12 +130,15 @@ EOD
 
   pre-deinstall: <<EOD
 #!/bin/sh
+# pkg sets PKG_UPGRADE when this version is being replaced by another. The new
+# one picks the running tunnel up where it is, so an upgrade costs no downtime.
+[ -n "\${PKG_UPGRADE:-}" ] && exit 0
+
 # teardown.sh only removes a default route and a gif interface it can prove it
 # created, so this is safe on a box where DS-Lite was never configured.
 configctl dslite stop >/dev/null 2>&1 || true
 
-# Drop runtime state. On an upgrade this runs before the new files are in
-# place and post-install reconfigures afterwards, so nothing is lost.
+# Drop runtime state.
 rm -f /var/run/dslite_* >/dev/null 2>&1 || true
 EOD
   post-deinstall: <<EOD

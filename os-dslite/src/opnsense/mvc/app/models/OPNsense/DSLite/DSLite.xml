@@ -83,6 +83,19 @@
             <Default>1</Default>
             <Required>Y</Required>
         </nat_enabled>
+        <!-- Sources the plugin's NAT rule leaves alone, see nat_rules() in configure.sh. -->
+        <nat_exclude type="NetworkField">
+            <Required>N</Required>
+            <AsList>Y</AsList>
+            <AddressFamily>ipv4</AddressFamily>
+            <WildcardEnabled>N</WildcardEnabled>
+            <ValidationMessage>Enter IPv4 networks, for example 10.30.0.0/24.</ValidationMessage>
+        </nat_exclude>
+        <!-- gif "noclamp": do not fragment tunnel packets to 1280 bytes. -->
+        <full_size type="BooleanField">
+            <Default>1</Default>
+            <Required>Y</Required>
+        </full_size>
         <xpass_fqdn type="HostnameField">
             <Required>N</Required>
         </xpass_fqdn>
@@ -97,6 +110,11 @@
             <AddressFamily>IPv6</AddressFamily>
             <NetMaskAllowed>N</NetMaskAllowed>
         </xpass_source_ipv6>
+        <xpass_server_pin type="TextField">
+            <Required>N</Required>
+            <Mask>/^sha256\/\/[A-Za-z0-9+\/]{43}=(;sha256\/\/[A-Za-z0-9+\/]{43}=)*$/</Mask>
+            <ValidationMessage>Must look like sha256//BASE64=, several separated by semicolons.</ValidationMessage>
+        </xpass_server_pin>
         <fixedip_interface_id type="TextField">
             <Required>N</Required>
             <Mask>/^[0-9a-fA-F:]+$/</Mask>

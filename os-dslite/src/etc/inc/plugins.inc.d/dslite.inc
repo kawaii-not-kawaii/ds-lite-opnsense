@@ -122,6 +122,13 @@ function dslite_cron()
 
     $model = new \OPNsense\DSLite\DSLite();
 
+    /*
+     * Repair what no hook reports: a first start that ran out of patience
+     * waiting for the prefix, or an address or route somebody else removed.
+     * Changes nothing when the tunnel matches the configuration.
+     */
+    $jobs[]['autocron'] = ['/usr/local/sbin/configctl -d dslite check', '*/5'];
+
     if ((string)$model->mode !== 'fixedip') {
         return $jobs;
     }
@@ -134,8 +141,12 @@ function dslite_cron()
      * Keep the provider-side registration alive between reconfigurations.
      * Must stay well below PREFIX_UPDATE_MAX_AGE in lib.sh, which is what
      * decides when a stored result counts as stale.
+     *
+     * Xpass expects a regular refresh: Yamaha's reference script sends one
+     * every 8 to 10 minutes.
      */
-    $jobs[]['autocron'] = ['/usr/local/sbin/configctl -d dslite prefix_update', '*/30'];
+    $interval = (string)$model->isp_profile === 'xpass' ? '*/10' : '*/30';
+    $jobs[]['autocron'] = ['/usr/local/sbin/configctl -d dslite prefix_update', $interval];
 
     return $jobs;
 }

@@ -59,6 +59,7 @@ scp -q "${SRC_DIR}/opnsense/www/js/widgets/Metadata/DSLite.xml" \
 # Backend scripts
 echo "  -> Backend scripts..."
 scp -q "${SRC_DIR}/opnsense/scripts/OPNsense/dslite/"*.sh \
+    "${SRC_DIR}/opnsense/scripts/OPNsense/dslite/"*.py \
     "${OPNSENSE_USER}@${OPNSENSE_HOST}:/usr/local/opnsense/scripts/OPNsense/dslite/"
 ssh "${OPNSENSE_USER}@${OPNSENSE_HOST}" "chmod +x /usr/local/opnsense/scripts/OPNsense/dslite/*.sh"
 

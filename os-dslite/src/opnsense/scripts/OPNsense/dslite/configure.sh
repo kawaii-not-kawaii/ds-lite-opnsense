@@ -1,63 +1,80 @@
 #!/bin/sh
 
-# DS-Lite / Fixed IP tunnel configuration script
-# Creates gif tunnel interface for IPv4-in-IPv6 encapsulation
+# DS-Lite / Fixed IP / MAP-E tunnel configuration script
 #
-# Invocation: no argument for the hook-driven path (boot, WAN renewal, Apply),
-# "restart" to tear down first, "start" from the service control.
+# Converges the running system on the configuration: anything already right is
+# left alone. A WAN renewal that changes nothing therefore does not interrupt
+# traffic, and running this again is always safe.
+#
+# Invocation:
+#   (none)    hooks: boot, WAN renewal, Apply
+#   start     service control
+#   restart   service control: tear down first
+#   check     periodic self-repair from cron: never waits for an address, logs
+#             only what it repairs, and respects a manual stop
 
 SCRIPT_DIR=$(dirname "$0")
-
-# Serialize concurrent invocations. rc.newwanip, a config save and the service
-# control can all fire at once; a wall-clock comparison is not serialization.
-LOCK_FILE="/var/run/dslite_configure.lock"
-if [ -z "${DSLITE_CONFIGURE_LOCKED}" ] && [ -x /usr/bin/lockf ]; then
-    DSLITE_CONFIGURE_LOCKED=1
-    export DSLITE_CONFIGURE_LOCKED
-    exec /usr/bin/lockf -k -t 120 "${LOCK_FILE}" "$0" "$@"
-fi
-
 . "${SCRIPT_DIR}/lib.sh"
 
-# Load configuration
-get_config
+dslite_lock "$0" "$@"
 
 ACTION="$1"
-STAMP_FILE="/var/run/dslite_configure.stamp"
 
-# Coalesce redundant hook-driven runs. Only the asynchronous path is debounced:
-# an explicit start/restart, and any run following a failure, must always do the
-# work. The stamp is written after a successful run, never before, so a failed
-# attempt can never suppress the retry that fixes it.
-case "${ACTION}" in
-    restart|start)
-        ;;
-    *)
-        if [ -f "${STAMP_FILE}" ]; then
-            LAST=$(cat "${STAMP_FILE}" 2>/dev/null)
-            case "${LAST}" in
-                ''|*[!0-9]*) LAST=0 ;;
-            esac
-            NOW=$(date +%s)
-            # A backwards clock step would otherwise suppress work indefinitely.
-            if [ "${LAST}" -le "${NOW}" ] && [ $(( NOW - LAST )) -lt 3 ]; then
-                logger -t dslite "Skipping duplicate configure trigger"
-                exit 0
-            fi
-        fi
-        ;;
-esac
+# Anything but the periodic check is a request to run, which ends a manual stop.
+if [ "${ACTION}" = "check" ]; then
+    [ -f "${STATE_STOPPED}" ] && exit 0
+else
+    rm -f "${STATE_STOPPED}"
+fi
 
-# Check if we should tear down first (restart)
+# Log progress; silent during the periodic check, which runs every few minutes.
+# Changes, warnings and errors go straight to logger instead.
+note() {
+    [ "${ACTION}" = "check" ] || logger -t dslite "$*"
+}
+
+# Run "$@" until it prints something, for up to 30 seconds: at boot, DHCPv6 and
+# the delegated prefix arrive after the interface is up. The check tries once.
+wait_for() {
+    local what="$1" attempt out
+    shift
+    out=$("$@")
+    for attempt in 1 2 3 4 5 6; do
+        [ -z "${out}" ] && [ "${ACTION}" != "check" ] || break
+        logger -t dslite "Waiting for ${what} (attempt ${attempt}/6)..."
+        sleep 5
+        out=$("$@")
+    done
+    printf '%s' "${out}"
+}
+
+# Put the tunnel source address on the WAN. Without it the tunnel cannot work,
+# so stop while whatever runs now is still untouched.
+require_wan_alias() {
+    if ! manage_wan_alias "${LOCAL_V6}" "${WAN_IF}"; then
+        logger -t dslite "ERROR: could not establish WAN /128 alias ${LOCAL_V6} on ${WAN_IF}; leaving the existing tunnel untouched"
+        exit 1
+    fi
+}
+
+get_config
+
+if [ "${DSLITE_ENABLED}" != "1" ]; then
+    [ "${ACTION}" = "check" ] && exit 0
+    logger -t dslite "DS-Lite is disabled, tearing down any existing tunnel"
+    "${SCRIPT_DIR}/teardown.sh"
+    exit 0
+fi
+
 if [ "${ACTION}" = "restart" ]; then
     "${SCRIPT_DIR}/teardown.sh"
 fi
 
-# Bail out if not enabled
-if [ "${DSLITE_ENABLED}" != "1" ]; then
-    logger -t dslite "DS-Lite is disabled, tearing down any existing tunnel"
-    "${SCRIPT_DIR}/teardown.sh"
-    exit 0
+# Refuse before touching addresses or the provider when the gif unit belongs to
+# something else.
+if tunnel_exists && ! tunnel_is_ours "${TUNNEL_IF}"; then
+    logger -t dslite "ERROR: ${TUNNEL_IF} exists but was not created by this plugin; refusing to take it over. Pick a free gif unit under Interfaces > DS-Lite (Tunnel Interface), or remove the conflicting tunnel."
+    exit 1
 fi
 
 # Determine tunnel parameters based on mode
@@ -66,16 +83,12 @@ TUNNEL_MODE=$(get_mode)
 WAN_IF=$(get_wan_if_device)
 
 if [ "${TUNNEL_MODE}" = "fixedip" ]; then
-    # Fixed IP mode: use member-specific parameters from Asahi Net / v6 Connect
+    # Fixed IP mode: use member-specific parameters from the provisioning mail
     FIXEDIP_INTERFACE_ID=$(config_get "//OPNsense/dslite/fixedip_interface_id")
-    FIXEDIP_AFTR=$(config_get "//OPNsense/dslite/fixedip_aftr")
     FIXEDIP_V4=$(config_get "//OPNsense/dslite/fixedip_v4")
-    FIXEDIP_UPDATE_URL=$(config_get "//OPNsense/dslite/fixedip_update_url")
-    FIXEDIP_AUTH_USER=$(config_get "//OPNsense/dslite/fixedip_auth_user")
-    FIXEDIP_AUTH_PASS=$(config_get "//OPNsense/dslite/fixedip_auth_pass")
 
-    if { [ "${ISP_PROFILE}" != "xpass" ] && [ -z "${FIXEDIP_INTERFACE_ID}" ]; } || [ -z "${FIXEDIP_AFTR}" ] || [ -z "${FIXEDIP_V4}" ]; then
-        logger -t dslite "ERROR: Fixed IP mode requires Interface ID, AFTR endpoint, and Fixed IPv4 address"
+    if [ -z "${FIXEDIP_AFTR}" ] || [ -z "${FIXEDIP_V4}" ]; then
+        logger -t dslite "ERROR: Fixed IP mode requires the AFTR endpoint and the fixed IPv4 address"
         exit 1
     fi
 
@@ -83,65 +96,53 @@ if [ "${TUNNEL_MODE}" = "fixedip" ]; then
     B4_ADDRESS="${FIXEDIP_V4}"
     AFTR_V4_ADDRESS=""
 
-    if [ "${ISP_PROFILE}" = "xpass" ]; then
-        if tunnel_exists && ! tunnel_is_ours "${TUNNEL_IF}"; then
-            logger -t dslite "ERROR: refusing Xpass registration for a tunnel owned by another service"
+    if [ "$(fixedip_provider)" = "xpass" ]; then
+        # Xpass has no Interface ID: the tunnel source is the address the WAN
+        # already has, which the provider learns through registration.
+        LOCAL_V6=$(wait_for "a global IPv6 address on ${WAN_IF}" \
+            python3 "${SCRIPT_DIR}/xpass.py" source "${WAN_IF}" 2>/dev/null)
+        if [ -z "${LOCAL_V6}" ]; then
+            [ "${ACTION}" = "check" ] ||
+                logger -t dslite "ERROR: Xpass needs exactly one usable global IPv6 address on ${WAN_IF}, or the one to use set under Xpass WAN Source IPv6"
             exit 1
         fi
-        # Use an existing WAN address; do not fabricate an IID or modify WAN aliases.
-        LOCAL_V6=$(python3 "${SCRIPT_DIR}/xpass.py" source "${WAN_IF}") || exit 1
-        python3 "${SCRIPT_DIR}/xpass.py" update "${WAN_IF}" --source "${LOCAL_V6}" || exit 1
-        # Core Source NAT owns translations, including endpoint-independent UDP.
-        NAT_ENABLED=0
+        # Leaving another mode or provider: its alias is not needed any more.
+        remove_wan_alias "${WAN_IF}"
     else
-    # Combine the provider's Interface ID with our prefix to form the routable
-    # tunnel source. How the ID maps in is provider-specific; see
-    # fixedip_iid_placement() in lib.sh for why this cannot be inferred.
-    #
-    # The anchor does not exist yet at boot -- DHCPv6 and PD land after the
-    # interface is up -- and deriving early would produce a CE the AFTR refuses
-    # while the tunnel still comes up, i.e. a silent blackhole. Retry on the
-    # same cadence as the DS-Lite and MAP-E branches.
-    LOCAL_V6=$(fixedip_local_v6 "${FIXEDIP_INTERFACE_ID}")
-    if [ -z "${LOCAL_V6}" ]; then
-        for attempt in 1 2 3 4 5 6; do
-            logger -t dslite "Waiting for IPv6 prefix delegation (attempt ${attempt}/6)..."
-            sleep 5
-            LOCAL_V6=$(fixedip_local_v6 "${FIXEDIP_INTERFACE_ID}")
-            [ -n "${LOCAL_V6}" ] && break
-        done
+        if [ -z "${FIXEDIP_INTERFACE_ID}" ]; then
+            logger -t dslite "ERROR: Fixed IP mode requires the Interface ID"
+            exit 1
+        fi
+
+        # Combine the provider's Interface ID with our prefix to form the
+        # routable tunnel source. How the ID maps in is provider-specific; see
+        # fixedip_iid_placement() in lib.sh for why this cannot be inferred.
+        LOCAL_V6=$(wait_for "IPv6 prefix delegation" fixedip_local_v6 "${FIXEDIP_INTERFACE_ID}")
+
+        if [ -z "${LOCAL_V6}" ]; then
+            # No prefix. Only usable when the operator entered a full address
+            # rather than an ID. A bare ID is not routable: building a tunnel
+            # on it would replace a working one with a silent blackhole.
+            case "${FIXEDIP_INTERFACE_ID}" in
+                [23][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]:*)
+                    LOCAL_V6="${FIXEDIP_INTERFACE_ID}"
+                    ;;
+                *)
+                    [ "${ACTION}" = "check" ] ||
+                        logger -t dslite "ERROR: no IPv6 prefix to derive the CE address from; leaving the tunnel as it is until one arrives"
+                    exit 1
+                    ;;
+            esac
+        fi
+        require_wan_alias
     fi
 
-    # Fallback: no prefix available yet, or no python3. The operator may also
-    # have entered a full address rather than an ID, in which case this is
-    # already correct.
-    if [ -z "${LOCAL_V6}" ]; then
-        LOCAL_V6="${FIXEDIP_INTERFACE_ID}"
-        logger -t dslite "Could not derive CE address from Interface ID; using ${LOCAL_V6} verbatim"
-    else
-        logger -t dslite "CE address ${LOCAL_V6} derived from Interface ID ${FIXEDIP_INTERFACE_ID} ($(fixedip_iid_placement) placement)"
-    fi
+    # Tell the provider, but only if the CE actually moved. Every half hour
+    # prefix_update.sh looks after the rest. A failure here must not keep the
+    # tunnel down: the previous registration may still be good.
+    "${SCRIPT_DIR}/prefix_update.sh" configure "${LOCAL_V6}"
 
-    # Assign/refresh the tunnel-local /128 on WAN, cleaning up any stale alias.
-    # A failure here means the tunnel source address does not exist, so the
-    # replacement tunnel would be unusable: stop before destroying the working
-    # one rather than after.
-    if ! manage_wan_alias "${LOCAL_V6}" "${WAN_IF}"; then
-        logger -t dslite "ERROR: could not establish WAN /128 alias ${LOCAL_V6} on ${WAN_IF}; leaving the existing tunnel untouched"
-        exit 1
-    fi
-    sleep 1
-
-    # Refresh the provider-side registration, but only if the CE actually moved.
-    # A reconfigure is not evidence that it did: the tunnel is rebuilt on every
-    # WAN renewal, and the delegated prefix usually survives those unchanged.
-    # Credentials never go over an unverified connection.
-    fixedip_register_if_changed "${FIXEDIP_UPDATE_URL}" "${FIXEDIP_AUTH_USER}" \
-        "${FIXEDIP_AUTH_PASS}" "${FIXEDIP_ALLOW_INSECURE}" "${LOCAL_V6}"
-
-    fi
-
-    logger -t dslite "Fixed IP mode: local=${LOCAL_V6} aftr=${AFTR_ADDRESS} ipv4=${B4_ADDRESS}"
+    note "Fixed IP mode ($(fixedip_provider)): local=${LOCAL_V6} aftr=${AFTR_ADDRESS} ipv4=${B4_ADDRESS}"
 elif [ "${TUNNEL_MODE}" = "mape" ]; then
     # MAP-E (RFC 7597) -- EXPERIMENTAL.
     MAPE_PROFILE=$(config_get "//OPNsense/dslite/mape_profile")
@@ -180,15 +181,7 @@ elif [ "${TUNNEL_MODE}" = "mape" ]; then
         exit 1
     fi
 
-    PD_PREFIX=$(get_pd_prefix)
-    if [ -z "${PD_PREFIX}" ]; then
-        for attempt in 1 2 3 4 5 6; do
-            logger -t dslite "Waiting for IPv6 prefix delegation (attempt ${attempt}/6)..."
-            sleep 5
-            PD_PREFIX=$(get_pd_prefix)
-            [ -n "${PD_PREFIX}" ] && break
-        done
-    fi
+    PD_PREFIX=$(wait_for "IPv6 prefix delegation" get_pd_prefix)
     if [ -z "${PD_PREFIX}" ]; then
         logger -t dslite "ERROR: MAP-E needs the delegated IPv6 prefix to derive the IPv4 address and PSID"
         exit 1
@@ -217,13 +210,9 @@ elif [ "${TUNNEL_MODE}" = "mape" ]; then
     AFTR_V4_ADDRESS=""
     LOCAL_V6="${MAPE_CE}"
 
-    if ! manage_wan_alias "${LOCAL_V6}" "${WAN_IF}"; then
-        logger -t dslite "ERROR: could not establish WAN /128 alias ${LOCAL_V6} on ${WAN_IF}; leaving the existing tunnel untouched"
-        exit 1
-    fi
-    sleep 1
+    require_wan_alias
 
-    logger -t dslite "MAP-E mode: ce=${MAPE_CE} br=${MAPE_BR} ipv4=${MAPE_IPV4} psid=${MAPE_PSID}/${MAPE_PSID_LEN} offset=${MAPE_PSID_OFFSET} ce_format=${MAPE_CE_FORMAT} (${MAPE_PORTS} ports in ${MAPE_RANGES} ranges)"
+    note "MAP-E mode: ce=${MAPE_CE} br=${MAPE_BR} ipv4=${MAPE_IPV4} psid=${MAPE_PSID}/${MAPE_PSID_LEN} offset=${MAPE_PSID_OFFSET} ce_format=${MAPE_CE_FORMAT} (${MAPE_PORTS} ports in ${MAPE_RANGES} ranges)"
 else
     # Standard DS-Lite mode
     if [ -z "${AFTR_ADDRESS}" ]; then
@@ -231,46 +220,25 @@ else
         exit 1
     fi
 
-    # A native global address on the WAN is preferred. Any /128 we manage
-    # ourselves is dropped first so that a Fixed IP -> DS-Lite mode change does
-    # not leave a stale alias behind, and cannot be picked as the source.
-    if read_alias_state; then
+    # A native global address on the WAN is preferred; without one, use <prefix>::1.
+    LOCAL_V6=$(get_wan_ipv6)
+    if [ -n "${LOCAL_V6}" ]; then
         if ! remove_wan_alias "${WAN_IF}"; then
             logger -t dslite "ERROR: could not remove the managed WAN /128 alias; aborting"
             exit 1
         fi
+    else
+        PD_PREFIX=$(wait_for "IPv6 prefix delegation" get_pd_prefix)
+        if [ -z "${PD_PREFIX}" ]; then
+            [ "${ACTION}" = "check" ] ||
+                logger -t dslite "ERROR: No global IPv6 address or delegated prefix on the WAN interface (${WAN_INTERFACE})"
+            exit 1
+        fi
+        LOCAL_V6="$(echo "${PD_PREFIX}" | sed 's|/.*||; s/::$//')::1"
+        require_wan_alias
     fi
 
-    # Get WAN IPv6 address (global scope)
-    LOCAL_V6=$(get_wan_ipv6)
-
-    # If no global address, try to derive one from DHCPv6-PD prefix
-    if [ -z "${LOCAL_V6}" ]; then
-        logger -t dslite "No global IPv6 on WAN, attempting to derive from PD prefix"
-        # PD may not be ready at boot, so retry for a while.
-        for attempt in 1 2 3 4 5 6; do
-            PD_PREFIX=$(get_pd_prefix)
-            if [ -n "${PD_PREFIX}" ]; then
-                BASE_PREFIX=$(echo "${PD_PREFIX}" | sed 's|/.*||; s/::$//')
-                LOCAL_V6="${BASE_PREFIX}::1"
-                if ! manage_wan_alias "${LOCAL_V6}" "${WAN_IF}"; then
-                    logger -t dslite "ERROR: could not establish WAN /128 alias ${LOCAL_V6} on ${WAN_IF}"
-                    exit 1
-                fi
-                sleep 1
-                break
-            fi
-            logger -t dslite "Waiting for IPv6 prefix delegation (attempt ${attempt}/6)..."
-            sleep 5
-        done
-    fi
-
-    if [ -z "${LOCAL_V6}" ]; then
-        logger -t dslite "ERROR: No global IPv6 address found on WAN interface (${WAN_INTERFACE})"
-        exit 1
-    fi
-
-    logger -t dslite "DS-Lite mode: local=${LOCAL_V6} aftr=${AFTR_ADDRESS}"
+    note "DS-Lite mode: local=${LOCAL_V6} aftr=${AFTR_ADDRESS} (from ${AFTR_SOURCE})"
 fi
 
 # Fixed IP and MAP-E both put a single public IPv4 on the tunnel and route via
@@ -280,57 +248,78 @@ case "${TUNNEL_MODE}" in
     *) TUNNEL_P2P=0 ;;
 esac
 
-# Tear down the existing tunnel, but only when it is ours. A gif unit belonging to
-# another consumer must not be hijacked.
-if tunnel_exists; then
-    if tunnel_is_ours "${TUNNEL_IF}"; then
-        logger -t dslite "Removing existing tunnel interface ${TUNNEL_IF}"
-        ifconfig "${TUNNEL_IF}" destroy 2>/dev/null
-    else
-        logger -t dslite "ERROR: ${TUNNEL_IF} exists but was not created by this plugin; refusing to take it over. Pick a free gif unit under Interfaces > DS-Lite (Tunnel Interface), or remove the conflicting tunnel."
+if [ "${TUNNEL_P2P}" = "1" ]; then
+    # Fixed IP / MAP-E: the public IPv4 as point-to-point on the tunnel
+    set -- "${B4_ADDRESS}" "${B4_ADDRESS}" 255.255.255.255 0xffffffff
+else
+    # DS-Lite: standard B4/AFTR point-to-point (RFC 6333)
+    set -- "${B4_ADDRESS}" "${AFTR_V4_ADDRESS}" 255.255.255.248 0xfffffff8
+fi
+
+# Compare and record addresses in the kernel's own spelling.
+AFTR_ADDRESS=$(v6_normalize "${AFTR_ADDRESS}")
+LOCAL_V6=$(v6_normalize "${LOCAL_V6}")
+if [ -z "${AFTR_ADDRESS}" ] || [ -z "${LOCAL_V6}" ]; then
+    logger -t dslite "ERROR: the AFTR or the tunnel source is not a valid IPv6 address"
+    exit 1
+fi
+
+# Keep the existing interface whenever its IPv4 address is right. Destroying a
+# gif drops every route through it, dpinger's monitor route included, and every
+# connection using it, WireGuard tunnels included. The endpoints, MTU and flags
+# can all be changed in place.
+CREATED=0
+if tunnel_exists && ! ifconfig "${TUNNEL_IF}" |
+        grep -q "inet $1 --> $2 netmask $4\([[:space:]]\|\$\)"; then
+    logger -t dslite "IPv4 address changed, rebuilding ${TUNNEL_IF}"
+    ifconfig "${TUNNEL_IF}" destroy
+fi
+
+if ! tunnel_exists; then
+    CREATED=1
+    rm -f "${STATE_OWNED_IF}"
+    if ! ifconfig "${TUNNEL_IF}" create; then
+        logger -t dslite "ERROR: Failed to create ${TUNNEL_IF}"
         exit 1
     fi
 fi
-rm -f "${STATE_OWNED_IF}"
 
-# Create gif tunnel interface
-if ! ifconfig "${TUNNEL_IF}" create; then
-    logger -t dslite "ERROR: Failed to create ${TUNNEL_IF}"
-    exit 1
-fi
-
-# Configure IPv6 tunnel endpoints (IPv4-in-IPv6)
-if ! ifconfig "${TUNNEL_IF}" inet6 tunnel "${LOCAL_V6}" "${AFTR_ADDRESS}"; then
-    logger -t dslite "ERROR: Failed to set tunnel endpoints"
-    ifconfig "${TUNNEL_IF}" destroy 2>/dev/null
-    exit 1
+read_tunnel_endpoints "${TUNNEL_IF}"
+if [ "${TUN_LOCAL}" != "${LOCAL_V6}" ] || [ "${TUN_REMOTE}" != "${AFTR_ADDRESS}" ]; then
+    if ! ifconfig "${TUNNEL_IF}" inet6 tunnel "${LOCAL_V6}" "${AFTR_ADDRESS}"; then
+        logger -t dslite "ERROR: Failed to set tunnel endpoints ${LOCAL_V6} -> ${AFTR_ADDRESS}"
+        [ "${CREATED}" = "1" ] && ifconfig "${TUNNEL_IF}" destroy 2>/dev/null
+        exit 1
+    fi
+    read_tunnel_endpoints "${TUNNEL_IF}"
+    logger -t dslite "Tunnel ${TUNNEL_IF} endpoints set: ${TUN_LOCAL} -> ${TUN_REMOTE}"
 fi
 
 # Claim ownership as soon as the endpoints are in place, so that a teardown
 # after a partial failure still knows this interface is ours to remove.
-record_owned_tunnel "${TUNNEL_IF}" "${LOCAL_V6}" "${AFTR_ADDRESS}"
+record_owned_tunnel "${TUNNEL_IF}" "${TUN_LOCAL}" "${TUN_REMOTE}"
 
-# Configure IPv4 addresses on tunnel
-if [ "${TUNNEL_P2P}" = "1" ]; then
-    # Fixed IP / MAP-E: assign the public IPv4 as point-to-point on the tunnel
-    ifconfig "${TUNNEL_IF}" inet "${B4_ADDRESS}" "${B4_ADDRESS}" netmask 255.255.255.255
+if [ "${CREATED}" = "1" ]; then
+    ifconfig "${TUNNEL_IF}" inet "$1" "$2" netmask "$3"
     logger -t dslite "IPv4 ${B4_ADDRESS} assigned to ${TUNNEL_IF}"
-else
-    # DS-Lite: standard B4/AFTR point-to-point (RFC 6333)
-    ifconfig "${TUNNEL_IF}" inet "${B4_ADDRESS}" "${AFTR_V4_ADDRESS}" netmask 255.255.255.248
 fi
 
-# Set MTU
-ifconfig "${TUNNEL_IF}" mtu "${MTU}"
+# Full-size tunnel packets. By default gif splits every outgoing IPv6 packet
+# into fragments of at most 1280 bytes whatever the path allows, so each
+# full-size upload packet is sent as two and must be put back together by the
+# AFTR. "noclamp" makes it use the real path MTU, and the kernel still fragments
+# if a router on the way reports a smaller one. Older kernels lack the flag.
+if [ "${FULL_SIZE}" = "1" ]; then
+    ifconfig "${TUNNEL_IF}" noclamp 2>/dev/null ||
+        note "This kernel has no gif noclamp flag; large upload packets will be fragmented"
+else
+    ifconfig "${TUNNEL_IF}" -noclamp 2>/dev/null
+fi
 
-# Bring interface up
+ifconfig "${TUNNEL_IF}" mtu "${MTU}"
 ifconfig "${TUNNEL_IF}" up
 
-logger -t dslite "Tunnel ${TUNNEL_IF} created via ${AFTR_ADDRESS}"
-
-# Install the default IPv4 route through the tunnel. Our own previous route is
-# withdrawn first; "route change" then adjusts an existing foreign route in
-# place rather than blindly deleting whatever is in the table.
+# Install the default IPv4 route through the tunnel.
 #
 # When OPNsense has a gateway on the tunnel it maintains the default route too,
 # and the only job left here is to make sure one exists at all: rebuilding the
@@ -345,18 +334,18 @@ OPNSENSE_GW=$(opnsense_gateway_address)
 if [ -n "${OPNSENSE_GW}" ]; then
     if [ -n "$(route -n get default 2>/dev/null)" ]; then
         rm -f "${STATE_OWNED_ROUTE}"
-        logger -t dslite "A default IPv4 route is already present; leaving it to OPNsense"
-    elif route add default "${OPNSENSE_GW}" 2>/dev/null; then
+        note "A default IPv4 route is already present; leaving it to OPNsense"
+    elif route add default "${OPNSENSE_GW}" >/dev/null 2>&1; then
         record_owned_route "gw" "${OPNSENSE_GW}" "${TUNNEL_IF}"
         logger -t dslite "Default IPv4 route set via ${OPNSENSE_GW} to match the OPNsense gateway on ${TUNNEL_IF}"
     else
         logger -t dslite "WARNING: Failed to add default route via ${OPNSENSE_GW}"
     fi
 
-    # dpinger's monitor route went down with the old tunnel. Put it back, or its
-    # probes follow the default route and report on whichever WAN owns it.
+    # dpinger's monitor route goes down with a destroyed tunnel. Put it back, or
+    # its probes follow the default route and report on whichever WAN owns it.
     OPNSENSE_MON=$(opnsense_gateway_monitor)
-    if [ -n "${OPNSENSE_MON}" ]; then
+    if [ -n "${OPNSENSE_MON}" ] && ! host_route_on_tunnel "${OPNSENSE_MON}"; then
         route delete -host -inet "${OPNSENSE_MON}" >/dev/null 2>&1
         if route add -host -inet "${OPNSENSE_MON}" "${OPNSENSE_GW}" >/dev/null 2>&1; then
             logger -t dslite "Monitor host route ${OPNSENSE_MON} via ${OPNSENSE_GW} restored"
@@ -393,26 +382,27 @@ else
     # loudly: the route installed below looks healthy in the routing table but
     # nothing monitors it, so WAN failover cannot trigger. That silence is what
     # made a disabled gateway look like a working tunnel until the link died.
-    logger -t dslite "WARNING: no enabled OPNsense gateway on ${TUNNEL_IF}; installing an unmonitored default route -- dpinger cannot probe it and WAN failover will NOT trigger for this tunnel"
-    remove_owned_default_route
-    if [ -n "$(route -n get default 2>/dev/null)" ]; then
+    note "WARNING: no enabled OPNsense gateway on ${TUNNEL_IF}; installing an unmonitored default route -- dpinger cannot probe it and WAN failover will NOT trigger for this tunnel"
+    if owned_default_route_live; then
+        :
+    elif [ -n "$(route -n get default 2>/dev/null)" ]; then
         # Same contract as the gateway branch above: whatever is there is either
         # the system's or the second WAN's after a failover, and taking it back
         # would undo that failover.
         rm -f "${STATE_OWNED_ROUTE}"
-        logger -t dslite "A default IPv4 route is already present and is not ours; leaving it alone"
+        note "A default IPv4 route is already present and is not ours; leaving it alone"
     elif [ "${TUNNEL_P2P}" = "1" ]; then
         # For IPIP tunnel, route via the tunnel interface directly
-        if route add default -interface "${TUNNEL_IF}" 2>/dev/null ||
-           route change default -interface "${TUNNEL_IF}" 2>/dev/null; then
+        if route add default -interface "${TUNNEL_IF}" >/dev/null 2>&1 ||
+           route change default -interface "${TUNNEL_IF}" >/dev/null 2>&1; then
             record_owned_route "iface" "-" "${TUNNEL_IF}"
             logger -t dslite "Default IPv4 route set via ${TUNNEL_IF}"
         else
             logger -t dslite "WARNING: Failed to add default route via ${TUNNEL_IF}"
         fi
     else
-        if route add default "${AFTR_V4_ADDRESS}" 2>/dev/null ||
-           route change default "${AFTR_V4_ADDRESS}" 2>/dev/null; then
+        if route add default "${AFTR_V4_ADDRESS}" >/dev/null 2>&1 ||
+           route change default "${AFTR_V4_ADDRESS}" >/dev/null 2>&1; then
             record_owned_route "gw" "${AFTR_V4_ADDRESS}" "${TUNNEL_IF}"
             logger -t dslite "Default IPv4 route set via ${AFTR_V4_ADDRESS}"
         else
@@ -421,34 +411,47 @@ else
     fi
 fi
 
-# Configure NAT and firewall rules via OPNsense's registered anchors
-if [ "${TUNNEL_MODE}" = "fixedip" ] && [ "${ISP_PROFILE}" = "xpass" ]; then
-    # Remove stale plugin rules when switching from another mode. Core rules
-    # remain untouched; core must provide Source NAT and MSS for this interface.
-    pfctl -a "dslite/nat" -F nat || exit 1
-    pfctl -a "dslite/fw" -F rules || exit 1
-fi
-if [ "${NAT_ENABLED}" = "1" ]; then
-    NAT_FILE="/tmp/dslite_nat.conf"
-    if [ "${TUNNEL_MODE}" = "mape" ]; then
-        # MAP-E: the BR identifies this CE by the source port, so translation
-        # must stay inside our assigned port set. map-e-portset makes pf pick
-        # ports from exactly the set RFC 7597 derives from offset/len/PSID.
-        cat > "${NAT_FILE}" << NATEOF
-nat on ${TUNNEL_IF} from any to any -> ${B4_ADDRESS} map-e-portset ${MAPE_PSID_OFFSET}/${MAPE_PSID_LEN}/${MAPE_PSID}
-NATEOF
-    elif [ "${TUNNEL_MODE}" = "fixedip" ]; then
-        # Fixed IP: NAT to the public fixed IP
-        cat > "${NAT_FILE}" << NATEOF
-nat on ${TUNNEL_IF} from any to any -> ${B4_ADDRESS}
-NATEOF
-    else
-        # DS-Lite: NAT to tunnel interface address
-        cat > "${NAT_FILE}" << NATEOF
-nat on ${TUNNEL_IF} from any to any -> (${TUNNEL_IF})
-NATEOF
-    fi
+# Load the NAT and MSS rules into the anchors registered by dslite_firewall().
+load_anchor() {
+    pfctl -a "dslite/$1" -f - 2>/dev/null
+}
 
+nat_rules() {
+    local net
+    [ "${NAT_ENABLED}" = "1" ] || return 0
+
+    # Networks that must never leave through the tunnel translated, such as a
+    # VLAN that belongs to a VPN. Filter rules run after NAT, so once the source
+    # is rewritten a rule blocking that network on the tunnel can no longer
+    # recognise it.
+    for net in $(echo "${NAT_EXCLUDE}" | tr ',' ' '); do
+        case "${net}" in
+            *[!0-9./]*) logger -t dslite "WARNING: ignoring invalid NAT exclusion ${net}" ;;
+            *) echo "no nat on ${TUNNEL_IF} inet from ${net} to any" ;;
+        esac
+    done
+
+    case "${TUNNEL_MODE}" in
+        mape)
+            # The BR identifies this CE by the source port, so translation must
+            # stay inside our assigned port set. map-e-portset makes pf pick
+            # ports from exactly the set RFC 7597 derives from offset/len/PSID.
+            # Without PSID bits the address is not shared and all ports are ours.
+            local ports=""
+            [ "${MAPE_PSID_LEN}" = "0" ] ||
+                ports=" map-e-portset ${MAPE_PSID_OFFSET}/${MAPE_PSID_LEN}/${MAPE_PSID}"
+            echo "nat on ${TUNNEL_IF} inet from any to any -> ${B4_ADDRESS}${ports}"
+            ;;
+        fixedip)
+            echo "nat on ${TUNNEL_IF} inet from any to any -> ${B4_ADDRESS}"
+            ;;
+        *)
+            echo "nat on ${TUNNEL_IF} inet from any to any -> (${TUNNEL_IF})"
+            ;;
+    esac
+}
+
+mss_rules() {
     # Clamp TCP MSS to what the tunnel can actually carry.
     #
     # Without this, a LAN client on a 1500-byte link advertises MSS 1460, the
@@ -471,35 +474,22 @@ NATEOF
     # address. Observed in the wild as established inbound SSH sessions from
     # unknown hosts, and as the GUI insisting the interface had no rules while
     # traffic flowed through it regardless.
-    FW_FILE="/tmp/dslite_fw.conf"
-    cat > "${FW_FILE}" << FWEOF
-match out on ${TUNNEL_IF} all scrub (max-mss ${MSS_CLAMP})
-match in on ${TUNNEL_IF} all scrub (max-mss ${MSS_CLAMP})
-FWEOF
+    echo "match out on ${TUNNEL_IF} all scrub (max-mss ${MSS_CLAMP})"
+    echo "match in on ${TUNNEL_IF} all scrub (max-mss ${MSS_CLAMP})"
+}
 
-    # Load into OPNsense's registered anchors
-    if pfctl -a "dslite/nat" -f "${NAT_FILE}" 2>/dev/null; then
-        logger -t dslite "NAT rules loaded for ${TUNNEL_IF}"
-    else
-        logger -t dslite "WARNING: Failed to load NAT anchor, trying filter reload"
-        configctl filter reload 2>/dev/null
-        sleep 1
-        pfctl -a "dslite/nat" -f "${NAT_FILE}" 2>/dev/null
-    fi
-
-    if pfctl -a "dslite/fw" -f "${FW_FILE}" 2>/dev/null; then
-        logger -t dslite "Firewall rules loaded for ${TUNNEL_IF}"
-    else
-        logger -t dslite "WARNING: Failed to load firewall anchor"
-    fi
+# Loaded on every run, also when NAT is off: an empty rule set clears whatever
+# an earlier configuration left in the anchor.
+if ! nat_rules | load_anchor nat; then
+    logger -t dslite "WARNING: Failed to load NAT anchor, trying filter reload"
+    configctl filter reload >/dev/null 2>&1
+    sleep 1
+    nat_rules | load_anchor nat || logger -t dslite "ERROR: NAT rules could not be loaded"
 fi
+mss_rules | load_anchor fw || logger -t dslite "ERROR: MSS rules could not be loaded"
 
 # Drop any cached health result so the next status poll reflects the new tunnel.
-rm -f /var/run/dslite_health_cache
+[ "${ACTION}" = "check" ] || rm -f /var/run/dslite_health_cache
 
-# Mark this run successful. The debounce above only ever suppresses work that
-# followed a run which actually completed.
-date +%s > "${STAMP_FILE}"
-
-logger -t dslite "Tunnel configuration complete (mode: ${TUNNEL_MODE})"
+note "Tunnel configuration complete (mode: ${TUNNEL_MODE})"
 exit 0

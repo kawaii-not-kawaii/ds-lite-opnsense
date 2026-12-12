@@ -23,7 +23,7 @@ resolve_name="one.one.one.one"
 resolve_a_status="untested";    resolve_a_answer="-"
 resolve_aaaa_status="untested"; resolve_aaaa_answer="-"
 
-inet_target="1.1.1.1";      inet_source="-";  inet_status="untested";  inet_rtt="-"
+inet_target="-";      inet_source="-";  inet_status="untested";  inet_rtt="-"
 ipv6_target="2606:4700:4700::1111"; ipv6_source="-"; ipv6_status="untested"; ipv6_rtt="-"
 
 ce_source=""; br_target=""; ce_to_br_status="untested"; ce_to_br_rtt="-"
@@ -94,7 +94,13 @@ if tunnel_exists; then
         wan_alias_status="skipped"
     fi
 
-    if [ -n "${tunnel_ipv4}" ]; then
+    inet_target=$(tunnel_probe_target) || inet_target="-"
+    if [ -n "${tunnel_ipv4}" ] && [ "${MODE}" = "mape" ] && [ "${inet_target}" != "-" ]; then
+        # TCP only: pings cannot cross a MAP-E BR, see tunnel_ipv4_probe().
+        inet_source="${tunnel_ipv4}"
+        tunnel_ipv4_probe "${tunnel_ipv4}" "${inet_target}" && inet_status="ok" || inet_status="ng"
+        mtu_probe_status="skipped"; mtu_frag_status="skipped"
+    elif [ -n "${tunnel_ipv4}" ] && [ "${inet_target}" != "-" ]; then
         inet_source="${tunnel_ipv4}"
         inet_ping_out=$(ping -c 1 -W "${PING_WAIT_MS}" -S "${tunnel_ipv4}" "${inet_target}" 2>&1)
         if [ $? -eq 0 ]; then

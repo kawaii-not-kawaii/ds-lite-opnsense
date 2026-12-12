@@ -90,3 +90,14 @@ than DS-Lite CGN).
 2. The netrc one-shot update (M2) and the `/128` alias state-file lifecycle (L5).
 3. The `.pkg` packaging (Makefile + build-pkg.sh).
 4. The diagnostics/status health suite — the highest-value borrow.
+
+---
+
+# Update, December 2026
+
+| Fork | What it added | Outcome |
+|---|---|---|
+| kohei0018 (`ocn-mape`) | OCN Virtual Connect profile, `draft03` CE format, TCP probe for MAP-E, Japanese guide | Merged with its history |
+| hrko (`codex/xpass-fixed-ip`) | `xpass.py`: registration over stdin, HTTP 200 only, tests | Taken. Added a server key pin, because the update server's certificate does not verify. Dropped: requiring hand-made NAT rules, refusing to start the tunnel when registration fails, and the fork's own installer URLs |
+| wjyzxcv (`main`) | First working Xpass setup | Its findings are used (WAN address as source, no Interface ID, hidden field). Not taken: `curl -k`, and treating any HTML answer as success. The MTU workaround is unnecessary without fragmentation |
+| unchained-llc (October 2026) | Address-state filter, never removing a foreign address, no time-based skipping of runs, reporting failures to the UI | Ported. Not taken: the rollback logic, since the tunnel is no longer torn down to change it |

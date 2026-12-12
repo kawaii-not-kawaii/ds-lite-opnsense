@@ -40,10 +40,17 @@
         'dslite': ['dslite\\.aftr_hostname', 'dslite\\.aftr_address'],
         'fixedip': ['dslite\\.fixedip_interface_id', 'dslite\\.fixedip_aftr', 'dslite\\.fixedip_v4',
                     'dslite\\.fixedip_update_url', 'dslite\\.fixedip_auth_user', 'dslite\\.fixedip_auth_pass',
-                    'dslite\\.fixedip_allow_insecure', 'dslite\\.xpass_fqdn', 'dslite\\.xpass_ddns_id', 'dslite\\.xpass_ddns_password', 'dslite\\.xpass_source_ipv6'],
+                    'dslite\\.fixedip_allow_insecure', 'dslite\\.xpass_fqdn', 'dslite\\.xpass_ddns_id',
+                    'dslite\\.xpass_ddns_password', 'dslite\\.xpass_server_pin', 'dslite\\.xpass_source_ipv6'],
         'mape': ['dslite\\.mape_profile', 'dslite\\.mape_br', 'dslite\\.mape_rule_ipv6',
                  'dslite\\.mape_rule_ipv4', 'dslite\\.mape_ea_length', 'dslite\\.mape_psid_offset', 'dslite\\.mape_ce_format']
     };
+
+    // Within Fixed IP: fields only Xpass uses, and fields Xpass does not use.
+    // (Hiding the Interface ID for Xpass was wjyzxcv's idea.)
+    var xpassOnly = ['dslite\\.xpass_fqdn', 'dslite\\.xpass_ddns_id', 'dslite\\.xpass_ddns_password',
+                     'dslite\\.xpass_server_pin', 'dslite\\.xpass_source_ipv6'];
+    var notXpass = ['dslite\\.fixedip_interface_id', 'dslite\\.fixedip_allow_insecure'];
 
     $( document ).ready(function() {
         var data_get_map = {'frm_general_settings':"/api/dslite/settings/get"};
@@ -70,6 +77,7 @@
         // Update AFTR fields when ISP profile changes
         $('#dslite\\.isp_profile').on('changed.bs.select', function() {
             updateProfileFields();
+            updateModeFields();
         });
 
         // Is "advanced mode" currently on?
@@ -115,6 +123,12 @@
                     setRowVisible(f, m === mode);
                 });
             });
+            if (mode === 'fixedip') {
+                var xpass = $('#dslite\\.isp_profile').val() === 'xpass';
+                (xpass ? notXpass : xpassOnly).forEach(function(f) {
+                    setRowVisible(f, false);
+                });
+            }
             if (mode === 'dslite') {
                 updateProfileFields();
             }
